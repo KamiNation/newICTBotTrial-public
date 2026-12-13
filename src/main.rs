@@ -449,13 +449,15 @@ async fn sessions_handler(State(state): State<Arc<RwLock<AppState>>>) -> Json<Ve
 }
 
 /// Bars answering one chart history request, oldest first. `to` is exclusive, as the charting
-/// library pages backwards from the oldest bar it already has (the first request may include
-/// the bar at `to`, the one forming at the replay time). The chart asks for at least
+/// library pages backwards from the oldest bar it already has. The first request ignores `to`
+/// and ends at the newest bar: `bars` never go past the replay time, and the chart may round
+/// `to` down (e.g. to UTC midnight), which would hide the forming daily candle, stamped at
+/// New York midnight (05:00 UTC). The chart asks for at least
 /// `count_back` bars: when `[from, to)` holds fewer (a weekend or holiday), older bars are
 /// added so it never steps over a stretch of data.
 fn select_history_bars(bars: &[Candle], from: i64, to: i64, count_back: i64, first: bool) -> Vec<&Candle> {
     let end = if first {
-        bars.partition_point(|c| c.time <= to)
+        bars.len()
     } else {
         bars.partition_point(|c| c.time < to)
     };
@@ -777,8 +779,10 @@ mod tests {
     fn history_pages_back_over_a_weekend_without_skipping_bars() {
         // Friday bars 10..=14, nothing over the weekend, Sunday bars 100..=102.
         let b = bars(&[10, 11, 12, 13, 14, 100, 101, 102]);
-        // First request: includes the bar forming at `to`.
+        // First request: ends at the newest bar (the one forming), even when the chart's `to`
+        // is earlier, as it is for a daily candle stamped after the UTC midnight `to`.
         assert_eq!(times(select_history_bars(&b, 99, 102, 3, true)), vec![100, 101, 102]);
+        assert_eq!(times(select_history_bars(&b, 99, 101, 3, true)), vec![100, 101, 102]);
         // Next page ends before the oldest bar the chart has; the window itself is the empty
         // weekend, so count_back fills it with Friday's last bars.
         assert_eq!(times(select_history_bars(&b, 50, 100, 3, false)), vec![12, 13, 14]);
