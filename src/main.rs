@@ -46,7 +46,7 @@ pub struct HistoryQuery {
     pub resolution: String,
     pub from: i64,
     pub to: i64,
-    #[serde(default)]
+    #[serde(rename = "countBack", alias = "countback", default)]
     pub countback: Option<i64>,
     #[serde(rename = "firstDataRequest", default)]
     pub first_data_request: Option<bool>,
@@ -448,6 +448,22 @@ async fn sessions_handler(State(state): State<Arc<RwLock<AppState>>>) -> Json<Ve
     )
 }
 
+/// Bars answering one chart history request, oldest first. `to` is exclusive, as the charting
+/// library pages backwards from the oldest bar it already has (the first request may include
+/// the bar at `to`, the one forming at the replay time). The chart asks for at least
+/// `count_back` bars: when `[from, to)` holds fewer (a weekend or holiday), older bars are
+/// added so it never steps over a stretch of data.
+fn select_history_bars(bars: &[Candle], from: i64, to: i64, count_back: i64, first: bool) -> Vec<&Candle> {
+    let end = if first {
+        bars.partition_point(|c| c.time <= to)
+    } else {
+        bars.partition_point(|c| c.time < to)
+    };
+    let in_range = bars[..end].partition_point(|c| c.time < from);
+    let by_count = end.saturating_sub(count_back.max(0) as usize);
+    bars[in_range.min(by_count)..end].iter().collect()
+}
+
 async fn udf_history_handler(
     State(state): State<Arc<RwLock<AppState>>>,
     Query(query): Query<HistoryQuery>,
@@ -468,10 +484,13 @@ async fn udf_history_handler(
         current_replay_time,
     );
 
-    let filtered: Vec<&Candle> = base_candles
-        .iter()
-        .filter(|c| c.time >= query.from && c.time <= query.to)
-        .collect();
+    let filtered = select_history_bars(
+        &base_candles,
+        query.from,
+        query.to,
+        query.countback.unwrap_or(0),
+        query.first_data_request.unwrap_or(false),
+    );
 
     if filtered.is_empty() {
         let next_time = base_candles
@@ -736,5 +755,38 @@ async fn handle_ws_socket(mut socket: WebSocket, state: Arc<RwLock<AppState>>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bars(times: &[i64]) -> Vec<Candle> {
+        times
+            .iter()
+            .map(|&t| Candle { time: t, open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 0.0 })
+            .collect()
+    }
+
+    fn times(v: Vec<&Candle>) -> Vec<i64> {
+        v.into_iter().map(|c| c.time).collect()
+    }
+
+    #[test]
+    fn history_pages_back_over_a_weekend_without_skipping_bars() {
+        // Friday bars 10..=14, nothing over the weekend, Sunday bars 100..=102.
+        let b = bars(&[10, 11, 12, 13, 14, 100, 101, 102]);
+        // First request: includes the bar forming at `to`.
+        assert_eq!(times(select_history_bars(&b, 99, 102, 3, true)), vec![100, 101, 102]);
+        // Next page ends before the oldest bar the chart has; the window itself is the empty
+        // weekend, so count_back fills it with Friday's last bars.
+        assert_eq!(times(select_history_bars(&b, 50, 100, 3, false)), vec![12, 13, 14]);
+        assert_eq!(times(select_history_bars(&b, 5, 12, 3, false)), vec![10, 11]);
+        // A wide window returns everything in it, even past count_back.
+        assert_eq!(times(select_history_bars(&b, 0, 100, 2, false)), vec![10, 11, 12, 13, 14]);
+        // `to` is exclusive on later pages: no duplicate of the bar the chart already has.
+        assert_eq!(times(select_history_bars(&b, 13, 14, 0, false)), vec![13]);
+        assert!(select_history_bars(&b, 0, 10, 5, false).is_empty());
     }
 }
