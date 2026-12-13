@@ -127,6 +127,8 @@ fn main() {
         }
     };
 
+    strategy::params::set_global(config.model.clone());
+
     let loader = match MarketDataLoader::load(&config.data, config.data_tz) {
         Ok(l) if !l.candles_1m.is_empty() => l,
         Ok(_) => {
@@ -141,9 +143,78 @@ fn main() {
 
     match config.command {
         Command::Scan => run_scan(&config, loader.candles_1m),
+        Command::Sensitivity => run_sensitivity(loader.candles_1m),
         Command::Serve => tokio::runtime::Runtime::new()
             .expect("tokio runtime")
             .block_on(serve(config, loader.candles_1m)),
+    }
+}
+
+/// `ict_bot sensitivity`: the scan re-run with each model setting moved down and up (and the
+/// tighter stop), side by side. If small changes flip the result, the model is fragile.
+fn run_sensitivity(all_1m: Vec<Candle>) {
+    use strategy::params::{current, with, ModelParams, StopPlacement};
+
+    let weekly = MarketDataLoader::aggregate_weekly(&all_1m);
+    let daily = MarketDataLoader::aggregate_daily(&all_1m);
+    let base = current();
+    let hhmm = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
+
+    let mut runs: Vec<(String, ModelParams)> = vec![("baseline".into(), base.clone())];
+    for k in [0.5, 1.75] {
+        runs.push((format!("sweep depth {:.2} bps", base.min_sweep_depth_bps * k), ModelParams { min_sweep_depth_bps: base.min_sweep_depth_bps * k, ..base.clone() }));
+    }
+    for k in [0.5, 2.0] {
+        runs.push((format!("min FVG {:.3} ATR", base.fvg_min_atr * k), ModelParams { fvg_min_atr: base.fvg_min_atr * k, ..base.clone() }));
+    }
+    for k in [0.5, 1.75] {
+        runs.push((format!("stop buffer {:.3} ATR", base.sl_buffer_atr * k), ModelParams { sl_buffer_atr: base.sl_buffer_atr * k, ..base.clone() }));
+    }
+    for d in [-60i32, 60] {
+        let end = (base.window_end_min as i32 + d).max(9 * 60) as u32;
+        runs.push((format!("window ends {}", hhmm(end)), ModelParams { window_end_min: end, ..base.clone() }));
+    }
+    let other_stop = match base.stop {
+        StopPlacement::SweepLeg => StopPlacement::FvgCandles,
+        StopPlacement::FvgCandles => StopPlacement::SweepLeg,
+    };
+    runs.push((format!("stop {:?}", other_stop), ModelParams { stop: other_stop, ..base.clone() }));
+
+    eprintln!("Running {} scans...", runs.len());
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = runs
+            .iter()
+            .map(|(_, p)| {
+                let (all_1m, weekly, daily) = (&all_1m, &weekly, &daily);
+                scope.spawn(move || with(p.clone(), || scan_all(all_1m, weekly, daily)))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("scan thread")).collect()
+    });
+
+    println!(
+        "Baseline: sweep depth {:.2} bps, min FVG {:.3} ATR, stop buffer {:.3} ATR, window 08:30-{}, stop {:?}, costs {:.2} pts/trade\n",
+        base.min_sweep_depth_bps, base.fvg_min_atr, base.sl_buffer_atr, hhmm(base.window_end_min), base.stop, base.round_trip_cost()
+    );
+    println!("{:<24} {:>6} {:>4} {:>4} {:>4} {:>9} {:>9} {:>8} {:>9}", "setting", "trades", "tgt", "stop", "flat", "gross", "net", "avg net", "worst");
+    for ((name, _), res) in runs.iter().zip(results) {
+        let trades: Vec<_> = res.iter().filter_map(|r| r.trade.as_ref()).collect();
+        let count = |o: TradeOutcome| trades.iter().filter(|t| t.outcome == o).count();
+        let gross: f64 = trades.iter().map(|t| t.points).sum();
+        let net: f64 = trades.iter().map(|t| t.net_points).sum();
+        let worst = trades.iter().map(|t| t.net_points).fold(f64::INFINITY, f64::min);
+        println!(
+            "{:<24} {:>6} {:>4} {:>4} {:>4} {:>+9.2} {:>+9.2} {:>8} {:>9}",
+            name,
+            trades.len(),
+            count(TradeOutcome::Target),
+            count(TradeOutcome::Stop),
+            count(TradeOutcome::Flat),
+            gross,
+            net,
+            if trades.is_empty() { "-".into() } else { format!("{:+.2}", net / trades.len() as f64) },
+            if trades.is_empty() { "-".into() } else { format!("{:+.2}", worst) },
+        );
     }
 }
 
@@ -163,13 +234,13 @@ fn run_scan(config: &AppConfig, all_1m: Vec<Candle>) {
     let opt = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_else(|| "-".into());
 
     println!(
-        "{:<10} {:<4} {:<4} {:>10} {:>10} {:>10}  {:<16} {:<5} {:>5} {:>10} {:>10} {:>10} {:<6} {:>5} {:>8}",
-        "date", "bias", "week", "draw", "buy_pool", "sell_pool", "sweep", "side", "time", "entry", "stop", "target", "result", "exit", "points"
+        "{:<10} {:<4} {:<4} {:>10} {:>10} {:>10}  {:<16} {:<5} {:>5} {:>10} {:>10} {:>10} {:<6} {:>5} {:>8} {:>8}",
+        "date", "bias", "week", "draw", "buy_pool", "sell_pool", "sweep", "side", "time", "entry", "stop", "target", "result", "exit", "points", "net"
     );
     let mut rows = vec![
-        "date,weekly_bias,week_confirms,daily_draw,buyside_pool,sellside_pool,sweep_time,sweep_level,sweep_side,trade_time,direction,entry,stop,target,outcome,exit_time,exit_price,points".to_string(),
+        "date,weekly_bias,week_confirms,daily_draw,buyside_pool,sellside_pool,sweep_time,sweep_level,sweep_side,trade_time,direction,entry,stop,target,outcome,exit_time,exit_price,points,net_points".to_string(),
     ];
-    let (mut wins, mut losses, mut flats, mut total) = (0, 0, 0, 0.0);
+    let (mut wins, mut losses, mut flats, mut total, mut net) = (0, 0, 0, 0.0, 0.0);
     for r in &results {
         let bias = match r.weekly_bias {
             DirectionalBias::Bullish => "BULL",
@@ -181,7 +252,7 @@ fn run_scan(config: &AppConfig, all_1m: Vec<Candle>) {
             .map(|(t, lvl, buy)| (format!("{} {}", ny(t), if buy { "BSL" } else { "SSL" }), lvl, t))
             .map(|(s, lvl, _)| format!("{s} {lvl:.0}"))
             .unwrap_or_else(|| "-".into());
-        let (side, time, entry, stop, target, outcome, exit, pts) = match &r.trade {
+        let (side, time, entry, stop, target, outcome, exit, pts, net_pts) = match &r.trade {
             Some(t) => {
                 match t.outcome {
                     TradeOutcome::Target => wins += 1,
@@ -189,6 +260,7 @@ fn run_scan(config: &AppConfig, all_1m: Vec<Candle>) {
                     TradeOutcome::Flat => flats += 1,
                 }
                 total += t.points;
+                net += t.net_points;
                 (
                     if t.is_short { "SHORT" } else { "LONG" },
                     ny(t.time),
@@ -198,17 +270,18 @@ fn run_scan(config: &AppConfig, all_1m: Vec<Candle>) {
                     format!("{:?}", t.outcome).to_uppercase(),
                     ny(t.exit_time),
                     format!("{:+.2}", t.points),
+                    format!("{:+.2}", t.net_points),
                 )
             }
-            None => ("-", "-".into(), "-".into(), "-".into(), "-".into(), "-".into(), "-".into(), "-".into()),
+            None => ("-", "-".into(), "-".into(), "-".into(), "-".into(), "-".into(), "-".into(), "-".into(), "-".into()),
         };
         println!(
-            "{:<10} {:<4} {:<4} {:>10} {:>10} {:>10}  {:<16} {:<5} {:>5} {:>10} {:>10} {:>10} {:<6} {:>5} {:>8}",
-            r.date, bias, if r.trade_direction.is_some() { "ok" } else { "no" }, opt(r.daily_draw), opt(r.buyside_pool), opt(r.sellside_pool), sweep, side, time, entry, stop, target, outcome, exit, pts
+            "{:<10} {:<4} {:<4} {:>10} {:>10} {:>10}  {:<16} {:<5} {:>5} {:>10} {:>10} {:>10} {:<6} {:>5} {:>8} {:>8}",
+            r.date, bias, if r.trade_direction.is_some() { "ok" } else { "no" }, opt(r.daily_draw), opt(r.buyside_pool), opt(r.sellside_pool), sweep, side, time, entry, stop, target, outcome, exit, pts, net_pts
         );
         let t = r.trade.as_ref();
         rows.push(format!(
-            "{},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.date,
             r.weekly_bias,
             r.trade_direction.is_some(),
@@ -227,13 +300,14 @@ fn run_scan(config: &AppConfig, all_1m: Vec<Candle>) {
             t.map(|t| ny(t.exit_time)).unwrap_or_default(),
             t.map(|t| format!("{:.2}", t.exit_price)).unwrap_or_default(),
             t.map(|t| format!("{:.2}", t.points)).unwrap_or_default(),
+            t.map(|t| format!("{:.2}", t.net_points)).unwrap_or_default(),
         ));
     }
     let trades = wins + losses + flats;
     let confirmed = results.iter().filter(|r| r.trade_direction.is_some()).count();
     let swept = results.iter().filter(|r| r.sweep.is_some()).count();
     println!(
-        "\n{} sessions | weekly bias confirmed by the forming week on {} | stop hunt on {} | {} trades: {} target, {} stop, {} flat at 16:00 | net {:+.2} points{}",
+        "\n{} sessions | weekly bias confirmed by the forming week on {} | stop hunt on {} | {} trades: {} target, {} stop, {} flat at 16:00 | gross {:+.2} points | after costs {:+.2}{}",
         results.len(),
         confirmed,
         swept,
@@ -242,7 +316,13 @@ fn run_scan(config: &AppConfig, all_1m: Vec<Candle>) {
         losses,
         flats,
         total,
-        if trades > 0 { format!(" | avg {:+.2}", total / trades as f64) } else { String::new() }
+        net,
+        if trades > 0 { format!(" | avg {:+.2} after costs", net / trades as f64) } else { String::new() }
+    );
+    let m = strategy::params::current();
+    println!(
+        "Costs: {:.2} pts slippage per side + {:.2} pts commission = {:.2} pts per trade",
+        m.slippage_points, m.commission_points, m.round_trip_cost()
     );
     if let Some(out) = &config.out {
         match std::fs::write(out, rows.join("\n") + "\n") {

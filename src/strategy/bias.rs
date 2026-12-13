@@ -221,7 +221,10 @@ pub struct WeeklyContext {
 /// actually expanding that way (bearish: trading below its open; bullish: above it). Both parts
 /// use only data that exists at `as_of`.
 pub fn weekly_context_as_of(weekly_all: &[Candle], candles_1m: &[Candle], as_of: i64) -> WeeklyContext {
-    let (bias, reason) = weekly_bias_as_of(weekly_all, as_of);
+    let (bias, reason) = match super::params::current().bias_override_at(as_of) {
+        Some(manual) => (manual, format!("Weekly bias set manually for this week: {manual:?}")),
+        None => weekly_bias_as_of(weekly_all, as_of),
+    };
     let visible = MarketDataLoader::session_candles_as_of(weekly_all, candles_1m, as_of);
     let forming = visible
         .last()

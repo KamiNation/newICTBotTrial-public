@@ -445,3 +445,37 @@ fn trade_exit_is_only_known_once_it_has_happened() {
     near(closed.exit_price, 14677.0, 0.05, "exit at the target");
     assert!(exit(closed.exit_time - 60).is_none(), "not closed the minute before it exits");
 }
+
+/// ICT's tighter stop option: beyond the candles that formed the gap instead of the whole
+/// sweep leg. Same entry and target, a smaller stop that is still above the gap.
+#[test]
+fn tighter_stop_sits_above_the_gap_but_below_the_sweep_leg_stop() {
+    use super::params::{with, ModelParams, StopPlacement};
+    let wide = levels_at(11, 40);
+    let tight = with(ModelParams { stop: StopPlacement::FvgCandles, ..Default::default() }, || levels_at(11, 40));
+    let (ws, ts) = (wide.signal_sl.unwrap(), tight.signal_sl.unwrap());
+    near(tight.signal_entry.unwrap(), wide.signal_entry.unwrap(), 1e-9, "same entry");
+    near(tight.signal_tp.unwrap(), wide.signal_tp.unwrap(), 1e-9, "same target");
+    assert!(ts < ws, "tight stop {ts} should be below the sweep-leg stop {ws}");
+    assert!(ts > 14820.8, "tight stop {ts} must stay above the gap top 14820.8");
+}
+
+/// A weekly bias you set yourself replaces the one read from the chart, but the forming week
+/// still has to agree: calling the week of 17 Jan bullish means no trade on the 21st.
+#[test]
+fn manual_weekly_bias_overrides_the_chart_and_still_needs_the_week_to_agree() {
+    use super::params::{parse_bias_override, with, ModelParams};
+    let manual = |dir: &str| {
+        let (week, bias) = parse_bias_override(&format!("2022-01-20={dir}")).unwrap();
+        ModelParams { bias_overrides: std::sync::Arc::new([(week, bias)].into_iter().collect()), ..Default::default() }
+    };
+    let bull = with(manual("bullish"), || levels_at(11, 40));
+    assert_eq!(bull.weekly_bias, "BULLISH");
+    assert!(bull.weekly_bias_reason.contains("manually"));
+    assert!(bull.trade_direction.is_none(), "week trades below its open: a bullish call stands aside");
+    assert!(!bull.has_signal);
+
+    let bear = with(manual("bearish"), || levels_at(11, 40));
+    assert_eq!(bear.trade_direction.as_deref(), Some("BEARISH"));
+    assert!(bear.has_signal, "a bearish call keeps the Episode 2 short");
+}

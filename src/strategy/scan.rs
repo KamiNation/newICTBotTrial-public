@@ -22,7 +22,6 @@ use crate::types::{Candle, DirectionalBias, TradeMark};
 /// shift, fill) must complete inside. ICT watches 08:30-11:00 but his own Episode 2 trade fills
 /// at 11:34, so the window ends at 12:00; nothing that fills at or after noon is taken.
 pub const SCAN_WINDOW_START_MIN: u32 = 8 * 60 + 30;
-pub const SCAN_WINDOW_END_MIN: u32 = 12 * 60;
 
 /// Open trades are closed at this New York time if neither stop nor target was hit.
 const FLATTEN_HOUR: u32 = 16;
@@ -51,8 +50,10 @@ pub struct SessionTrade {
     pub outcome: TradeOutcome,
     pub exit_time: i64,
     pub exit_price: f64,
-    /// Result in index points (handles), positive = profit.
+    /// Result in index points (handles), positive = profit, before costs.
     pub points: f64,
+    /// `points` after slippage on both sides and commission (the cost settings).
+    pub net_points: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,7 +90,8 @@ pub fn scan_session(
 ) -> Option<SessionResult> {
     let (start, end) = MarketDataLoader::session_bounds(date)?;
     let window_start = MarketDataLoader::ny_clock(date, SCAN_WINDOW_START_MIN / 60, SCAN_WINDOW_START_MIN % 60)?;
-    let window_end = MarketDataLoader::ny_clock(date, SCAN_WINDOW_END_MIN / 60, SCAN_WINDOW_END_MIN % 60)?;
+    let end_min = super::params::current().window_end_min;
+    let window_end = MarketDataLoader::ny_clock(date, end_min / 60, end_min % 60)?;
     let flatten_time = MarketDataLoader::ny_clock(date, FLATTEN_HOUR, 0)?;
 
     let lo = all_1m.partition_point(|c| c.time < start - HISTORY_DAYS * 86_400);
@@ -176,6 +178,7 @@ fn resolve_trade(
     flatten_time: i64,
 ) -> SessionTrade {
     let pnl = |exit: f64| if is_short { entry - exit } else { exit - entry };
+    let cost = super::params::current().round_trip_cost();
     let mut last = None;
     for c in bars.iter().take_while(|c| c.time < flatten_time) {
         let (stop_hit, target_hit) = if is_short {
@@ -185,20 +188,20 @@ fn resolve_trade(
         };
         // Stop is checked first: inside one bar the order is unknown, so assume the worse case.
         if stop_hit {
-            return SessionTrade { time, is_short, entry, stop, target, outcome: TradeOutcome::Stop, exit_time: c.time, exit_price: stop, points: pnl(stop) };
+            return SessionTrade { time, is_short, entry, stop, target, outcome: TradeOutcome::Stop, exit_time: c.time, exit_price: stop, points: pnl(stop), net_points: pnl(stop) - cost };
         }
         if target_hit {
-            return SessionTrade { time, is_short, entry, stop, target, outcome: TradeOutcome::Target, exit_time: c.time, exit_price: target, points: pnl(target) };
+            return SessionTrade { time, is_short, entry, stop, target, outcome: TradeOutcome::Target, exit_time: c.time, exit_price: target, points: pnl(target), net_points: pnl(target) - cost };
         }
         last = Some(c);
     }
     let (exit_time, exit_price) = last.map(|c| (c.time, c.close)).unwrap_or((time, entry));
-    SessionTrade { time, is_short, entry, stop, target, outcome: TradeOutcome::Flat, exit_time, exit_price, points: pnl(exit_price) }
+    SessionTrade { time, is_short, entry, stop, target, outcome: TradeOutcome::Flat, exit_time, exit_price, points: pnl(exit_price), net_points: pnl(exit_price) - cost }
 }
 
 /// Scans every session in the dataset that trades during the morning window.
 pub fn scan_all(all_1m: &[Candle], weekly_all: &[Candle], daily_all: &[Candle]) -> Vec<SessionResult> {
-    MarketDataLoader::trading_days(all_1m, SCAN_WINDOW_START_MIN, SCAN_WINDOW_END_MIN)
+    MarketDataLoader::trading_days(all_1m, SCAN_WINDOW_START_MIN, super::params::current().window_end_min)
         .into_iter()
         .filter_map(|d| scan_session(all_1m, weekly_all, daily_all, d))
         .collect()

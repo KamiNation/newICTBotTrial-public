@@ -4,10 +4,7 @@ use crate::types::{
 };
 use crate::strategy::liquidity::LiquiditySweepEvent;
 
-/// Minimum FVG size as a fraction of ATR (carried over from the original engine).
-const FVG_MIN_ATR: f64 = 0.08;
-/// Stop buffer beyond the sweep-leg extreme as a fraction of ATR (carried over).
-const SL_BUFFER_ATR: f64 = 0.20;
+use crate::strategy::params::{self, StopPlacement};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionSignal {
@@ -137,7 +134,7 @@ pub fn detect_market_structure_shift(
         let c3 = &candles[i + 1];
         let atr = calculate_atr(&candles[..=i + 1], 14);
         let gap = lo(c1) - hi(c3);
-        if gap < FVG_MIN_ATR * atr {
+        if gap < params::current().fvg_min_atr * atr {
             return None;
         }
         let (top, bottom) = if buy { (lo(c1), hi(c3)) } else { (-hi(c3), -lo(c1)) };
@@ -193,7 +190,8 @@ pub fn sweep_leg_extreme(candles: &[Candle], sweep: &LiquiditySweepEvent, end_ti
 ///   AFTER the FVG completes that trades into the gap. The setup is void if the stop level is
 ///   taken before a fill.
 /// - Stop: beyond the sweep-leg extreme (sweep candle through the displacement candle) plus a
-///   volatility buffer.
+///   volatility buffer; with the `FvgCandles` setting, beyond only the candles that formed the
+///   gap (ICT's tighter stop).
 /// - Target: the nearest UNMITIGATED opposing imbalance beyond the 50% level (for shorts, the
 ///   highest-topped untouched bullish gap below it; its top is the target). If there is none,
 ///   the "opposite low" of the homework slide: the nearest untaken 2m swing low below the 50%
@@ -217,15 +215,23 @@ pub fn evaluate_execution_entry(
     let day_low = asof.iter().map(|c| c.low).fold(f64::MAX, f64::min);
     let equilibrium_50 = (day_high + day_low) / 2.0;
     let atr = calculate_atr(asof, 14);
-    let sl_buffer = SL_BUFFER_ATR * atr;
-    let min_gap = FVG_MIN_ATR * atr;
+    let settings = params::current();
+    let sl_buffer = settings.sl_buffer_atr * atr;
+    let min_gap = settings.fvg_min_atr * atr;
+    // Tighter stop option: only the candles that formed the gap (the one before the
+    // displacement candle, and the displacement candle itself).
+    let gap_candles = &candles[d.saturating_sub(1)..=d];
 
     if !fvg.is_bullish {
         // Bearish setup: the FVG must sit in premium (above the 50% level).
         if fvg.bottom < equilibrium_50 {
             return None;
         }
-        let leg_high = candles[s..=d].iter().map(|c| c.high).fold(f64::MIN, f64::max);
+        let stop_ref = match settings.stop {
+            StopPlacement::SweepLeg => &candles[s..=d],
+            StopPlacement::FvgCandles => gap_candles,
+        };
+        let leg_high = stop_ref.iter().map(|c| c.high).fold(f64::MIN, f64::max);
         let stop_loss = leg_high + sl_buffer;
         let entry_level = fvg.bottom;
 
@@ -310,7 +316,11 @@ pub fn evaluate_execution_entry(
         if fvg.top > equilibrium_50 {
             return None;
         }
-        let leg_low = candles[s..=d].iter().map(|c| c.low).fold(f64::MAX, f64::min);
+        let stop_ref = match settings.stop {
+            StopPlacement::SweepLeg => &candles[s..=d],
+            StopPlacement::FvgCandles => gap_candles,
+        };
+        let leg_low = stop_ref.iter().map(|c| c.low).fold(f64::MAX, f64::min);
         let stop_loss = leg_low - sl_buffer;
         let entry_level = fvg.top;
 

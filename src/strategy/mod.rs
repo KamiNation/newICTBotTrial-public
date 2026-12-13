@@ -1,6 +1,7 @@
 pub mod bias;
 pub mod execution;
 pub mod liquidity;
+pub mod params;
 pub mod scan;
 pub mod sessions;
 

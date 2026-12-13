@@ -5,7 +5,7 @@ use tokio::sync::{broadcast, RwLock};
 use tracing::info;
 
 use crate::data::loader::MarketDataLoader;
-use crate::strategy::bias::{identify_daily_draw_on_liquidity, weekly_bias_as_of};
+use crate::strategy::bias::{identify_daily_draw_on_liquidity, weekly_context_as_of};
 use crate::types::{Candle, DirectionalBias};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,7 +187,8 @@ impl ReplayEngine {
             .unwrap_or_else(|| "Unknown".to_string());
 
         // Dynamically evaluate Weekly Bias and Daily DOL up to current_time (Zero hardcoding)
-        let (bias, reason) = weekly_bias_as_of(&self.weekly_candles_all, current_time);
+        let ctx = weekly_context_as_of(&self.weekly_candles_all, &self.all_1m_candles, current_time);
+        let (bias, reason) = (ctx.bias, ctx.reason);
 
         let daily_up_to_now: Vec<Candle> = crate::data::MarketDataLoader::session_candles_as_of(
             &self.daily_candles_all,

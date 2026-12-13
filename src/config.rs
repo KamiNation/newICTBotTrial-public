@@ -2,8 +2,10 @@
 //! date is compiled in: every value can be set per run.
 //!
 //! ```text
-//! ict_bot [serve|scan] [--data PATH] [--data-tz ZONE] [--symbol SYM] [--description TEXT]
-//!                      [--tick SIZE] [--start WHEN] [--port N] [--out FILE]
+//! ict_bot [serve|scan|sensitivity] [--data PATH] [--data-tz ZONE] [--symbol SYM]
+//!         [--description TEXT] [--tick SIZE] [--start WHEN] [--port N] [--out FILE]
+//!         [model settings: --stop --bias --slippage --commission --sweep-depth-bps
+//!          --fvg-min-atr --sl-buffer-atr --window-end]
 //! ```
 //!
 //! Each flag also has an environment variable (`ICT_DATA`, `ICT_DATA_TZ`, `ICT_SYMBOL`,
@@ -13,12 +15,16 @@ use std::path::{Path, PathBuf};
 
 use chrono_tz::Tz;
 
+use crate::strategy::params::{parse_bias_override, ModelParams, StopPlacement};
+
 pub const USAGE: &str = "\
-Usage: ict_bot [serve|scan] [options]
+Usage: ict_bot [serve|scan|sensitivity] [options]
 
 Commands:
   serve (default)   Start the replay dashboard on http://localhost:<port>
   scan              Run the model over every session in the data and print each trade
+  sensitivity       Re-run the scan with each model setting moved down and up, to see
+                    whether the results depend on the exact values chosen
 
 Options:
   --data PATH         1-minute OHLCV CSV (default: newest .csv in data/)
@@ -32,12 +38,27 @@ Options:
   --port N            Dashboard port (default: 3000)
   --out FILE          scan: also write the results as CSV to FILE
   -h, --help          Show this help
+
+Model settings (the video does not give these; defaults in brackets):
+  --stop leg|fvg          Stop beyond the whole sweep leg, or ICT's tighter stop beyond the
+                          candles that formed the fair value gap [leg]
+  --bias DATE=DIR         Set the weekly bias yourself for the week containing DATE, e.g.
+                          --bias 2022-01-17=bearish (DIR: bearish, bullish or neutral).
+                          Repeat for more weeks. The forming week must still confirm it.
+  --slippage POINTS       Slippage per side [0.25]
+  --commission POINTS     Commission per round trip, in points [0.25]
+  --sweep-depth-bps N     How far price must trade through a stop pool to count as a
+                          sweep, in basis points of price [3]
+  --fvg-min-atr N         Smallest fair value gap, as a fraction of ATR [0.08]
+  --sl-buffer-atr N       Stop buffer, as a fraction of ATR [0.20]
+  --window-end HH:MM      End of the New York morning window [12:00]
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Serve,
     Scan,
+    Sensitivity,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +72,7 @@ pub struct AppConfig {
     pub start: String,
     pub port: u16,
     pub out: Option<PathBuf>,
+    pub model: ModelParams,
 }
 
 impl AppConfig {
@@ -68,6 +90,11 @@ impl AppConfig {
         let mut start = env("ICT_START").unwrap_or_else(|| "latest".into());
         let mut port = env("ICT_PORT").unwrap_or_else(|| "3000".into());
         let mut out = None;
+        let mut model = ModelParams::default();
+        let mut overrides = std::collections::BTreeMap::new();
+        let num = |flag: &str, v: String| -> Result<f64, String> {
+            v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("Invalid {flag} '{v}'"))
+        };
 
         let mut it = args.into_iter();
         while let Some(arg) = it.next() {
@@ -79,6 +106,7 @@ impl AppConfig {
             match flag.as_str() {
                 "serve" => command = Command::Serve,
                 "scan" => command = Command::Scan,
+                "sensitivity" => command = Command::Sensitivity,
                 "-h" | "--help" | "help" => return Err(USAGE.to_string()),
                 "--data" => data = Some(PathBuf::from(value()?)),
                 "--data-tz" => data_tz = value()?,
@@ -88,6 +116,23 @@ impl AppConfig {
                 "--start" => start = value()?,
                 "--port" => port = value()?,
                 "--out" => out = Some(PathBuf::from(value()?)),
+                "--stop" => {
+                    model.stop = match value()?.to_ascii_lowercase().as_str() {
+                        "leg" | "sweep" | "sweep-leg" => StopPlacement::SweepLeg,
+                        "fvg" | "tight" => StopPlacement::FvgCandles,
+                        v => return Err(format!("Invalid --stop '{v}' (use leg or fvg)")),
+                    }
+                }
+                "--bias" => {
+                    let (week, bias) = parse_bias_override(&value()?)?;
+                    overrides.insert(week, bias);
+                }
+                "--slippage" => model.slippage_points = num(&flag, value()?)?,
+                "--commission" => model.commission_points = num(&flag, value()?)?,
+                "--sweep-depth-bps" => model.min_sweep_depth_bps = num(&flag, value()?)?,
+                "--fvg-min-atr" => model.fvg_min_atr = num(&flag, value()?)?,
+                "--sl-buffer-atr" => model.sl_buffer_atr = num(&flag, value()?)?,
+                "--window-end" => model.window_end_min = parse_hhmm(&value()?)?,
                 other => return Err(format!("Unknown argument '{other}'\n\n{USAGE}")),
             }
         }
@@ -101,7 +146,9 @@ impl AppConfig {
         let tick: f64 = tick.parse().ok().filter(|t: &f64| *t > 0.0).ok_or_else(|| format!("Invalid --tick '{tick}'"))?;
         let port: u16 = port.parse().map_err(|_| format!("Invalid --port '{port}'"))?;
 
-        Ok(Self { command, data, data_tz, symbol, description, tick, start, port, out })
+        model.bias_overrides = std::sync::Arc::new(overrides);
+
+        Ok(Self { command, data, data_tz, symbol, description, tick, start, port, out, model })
     }
 
     /// TradingView `pricescale` / `minmov` for the tick size (0.25 -> 100 / 25).
@@ -112,6 +159,18 @@ impl AppConfig {
         }
         (scale as i32, (self.tick * scale as f64).round() as i32)
     }
+}
+
+/// `HH:MM` as minutes after midnight; the window must end after it opens (08:30).
+fn parse_hhmm(v: &str) -> Result<u32, String> {
+    let bad = || format!("Invalid --window-end '{v}' (use HH:MM, after 08:30)");
+    let (h, m) = v.split_once(':').ok_or_else(bad)?;
+    let (h, m): (u32, u32) = (h.parse().map_err(|_| bad())?, m.parse().map_err(|_| bad())?);
+    let min = h * 60 + m;
+    if h > 23 || m > 59 || min <= 8 * 60 + 30 {
+        return Err(bad());
+    }
+    Ok(min)
 }
 
 /// The most recently modified `.csv` in `dir`, so dropping in a fresh export is enough.
@@ -150,6 +209,24 @@ mod tests {
         assert_eq!(c.price_scale(), (10, 1));
         c.tick = 0.00005;
         assert_eq!(c.price_scale(), (100000, 5));
+    }
+
+    #[test]
+    fn model_settings() {
+        let c = parse(&[
+            "sensitivity", "--data", "x.csv", "--stop", "fvg", "--bias", "2022-01-19=bearish",
+            "--slippage", "0.5", "--commission=1", "--sweep-depth-bps", "5", "--window-end", "11:00",
+        ])
+        .unwrap();
+        assert_eq!(c.command, Command::Sensitivity);
+        assert_eq!(c.model.stop, StopPlacement::FvgCandles);
+        assert_eq!(c.model.bias_overrides.len(), 1);
+        assert_eq!(c.model.round_trip_cost(), 2.0);
+        assert_eq!(c.model.min_sweep_depth_bps, 5.0);
+        assert_eq!(c.model.window_end_min, 11 * 60);
+        assert!(parse(&["--data", "x.csv", "--stop", "wide"]).is_err());
+        assert!(parse(&["--data", "x.csv", "--window-end", "08:00"]).is_err());
+        assert!(parse(&["--data", "x.csv", "--slippage", "-1"]).is_err());
     }
 
     #[test]

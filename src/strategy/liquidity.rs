@@ -22,22 +22,17 @@ pub struct LiquidityPool {
     pub sweep_time: Option<i64>,
 }
 
-/// NY trading window, in minutes after midnight New York time.
-/// Episode 2 says he watches ~08:30-11:00, but his own trade sweeps at 11:22, so the window
-/// is a soft preference: it is extended to 12:00 (end exclusive).
+/// NY trading window start, in minutes after midnight New York time. The end is a setting
+/// (`params::ModelParams::window_end_min`, default 12:00): Episode 2 says he watches
+/// ~08:30-11:00, but his own trade sweeps at 11:22, so the window is a soft preference.
 pub const NY_WINDOW_START_MIN: u32 = 8 * 60 + 30;
-pub const NY_WINDOW_END_MIN: u32 = 12 * 60;
 
-/// Minimum distance a pool must be traded through to count as a raid/sweep, in basis points
-/// of the pool price (3 bps ~= 4.4 pts on NQ at 14,800). The transcript gives no number;
-/// this is a chosen parameter. Price-relative so it stays asset-agnostic.
-pub const MIN_SWEEP_DEPTH_BPS: f64 = 3.0;
-
-/// Check if a given timestamp falls within the NY trading window (08:30 to 12:00 NY)
+/// Check if a given timestamp falls within the NY trading window (08:30 to the window end).
 pub fn is_in_ny_killzone(timestamp: i64) -> bool {
+    let end = super::params::current().window_end_min;
     if let Some(dt) = New_York.timestamp_opt(timestamp, 0).single() {
         let minutes = dt.hour() * 60 + dt.minute();
-        minutes >= NY_WINDOW_START_MIN && minutes < NY_WINDOW_END_MIN
+        minutes >= NY_WINDOW_START_MIN && minutes < end
     } else {
         false
     }
@@ -314,7 +309,8 @@ pub fn find_relative_equal_points(
 ///
 /// A sweep only counts when the OPPOSITE side was raided first (the "sucker drop": sell stops
 /// are taken before the run on buy stops, mirrored for bullish), and the sweep itself must trade
-/// through the pool by at least `MIN_SWEEP_DEPTH_BPS`. The sweep candle must be inside the NY
+/// through the pool by at least the `min_sweep_depth_bps` setting (default 3 bps, ~4.4 pts on
+/// NQ at 14,800; the transcript gives no number, so it is a chosen parameter). The sweep candle must be inside the NY
 /// window. If both directions are eligible (neutral bias) the earlier sweep wins.
 pub fn detect_liquidity_sweep_from_pools(
     candles_exec: &[Candle],
@@ -340,7 +336,7 @@ pub fn detect_liquidity_sweep_from_pools(
 }
 
 fn pool_depth(price: f64) -> f64 {
-    price.abs() * MIN_SWEEP_DEPTH_BPS / 10_000.0
+    price.abs() * super::params::current().min_sweep_depth_bps / 10_000.0
 }
 
 /// `target_is_buy` = true: look for a buy-stop sweep, which requires a prior sell-stop raid.
