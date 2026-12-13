@@ -87,17 +87,21 @@ Each option can also be set with an environment variable: `ICT_DATA`, `ICT_DATA_
 
 ### How a session is evaluated
 
-For every trading day the bot rebuilds ICT's Episode 2 top-down process using only data that existed at the time:
+The bot never looks at a finished candle before it has finished. At any replay minute it sees exactly what a TradingView chart would show at that minute: completed candles, plus the weekly and daily candles **still forming**, rebuilt from the 1-minute bars printed so far. 2-minute structure only uses completed 2-minute candles. `scan` uses the same code: it replays every session minute by minute and takes the first minute a signal exists.
 
-1. **Weekly bias** from the last completed weekly candle (CME session weeks, Sunday 18:00 to Friday 17:00 New York).
-2. **Daily draw on liquidity**: the nearest unraided old daily low (bearish) or high (bullish), as of 08:29 New York.
-3. **Overnight range** (18:00 the evening before to 08:30): its high is the buy-stop pool, its low the sell-stop pool.
-4. **Stop hunt** in the 08:30-12:00 window: the opposite pool is raided first (the "sucker drop"), then the pool in the direction of the trade is swept.
-5. **2-minute market structure shift + fair value gap** in premium (shorts) or discount (longs); entry on the return into the gap, stop beyond the sweep leg, target the top of the nearest untouched opposing imbalance beyond the 50% level.
+Top-down, each layer gates the next:
 
-`scan` then walks each trade forward on 1-minute bars: target first, stop first (a bar touching both counts as a stop), or flat at 16:00.
+1. **Weekly:** bias from the completed weeks. Setups are allowed only while the **forming week agrees** with it (bearish bias: the week is trading below its open, so shorts only; bullish: above its open, so longs only). Otherwise the bot stands aside.
+2. **Daily:** there must be a draw on liquidity in that direction (nearest unraided old daily low for shorts, high for longs).
+3. **1 hour:** the overnight range, 18:00 the evening before to 08:30 New York.
+4. **15 minute:** its high is the buy-stop pool, its low the sell-stop pool. The opposite pool must be raided first (the "sucker drop"), then the pool in the trade's direction swept, inside 08:30-12:00.
+5. **2 minute:** a market structure shift and a fair value gap in premium (shorts) or discount (longs). Entry on the return into the gap, filled before 12:00. Stop beyond the sweep leg. Target: the nearest untouched opposing imbalance beyond the 50% level, else the nearest untaken intraday swing low/high there (the "opposite low/high"), else the day's range low/high. Targets stay inside the day's range.
 
-The Episode 2 trade itself (Friday 21 Jan 2022, short around 14,811, covered at 14,677) is kept as a regression test in `src/strategy/ep2_regression.rs`. The model has no knowledge of that date; the test checks that the generic scan finds the trade on its own.
+`scan` walks each trade forward on 1-minute bars: target first, stop first (a bar touching both counts as a stop), or flat at 16:00.
+
+**Startup walkthrough:** the dashboard opens on the weekly chart and steps down 1W → 1D → 1h → 15m → 2m, explaining the decision at each level as of the replay time, then starts the 2-minute replay. Use **⤵ Top-down** to run it again at any time.
+
+The Episode 2 trade itself (Friday 21 Jan 2022, short around 14,811, covered at 14,677) is kept as a regression test in `src/strategy/ep2_regression.rs`. The model has no knowledge of that date; the tests check that the minute-by-minute scan finds the trade on its own.
 
 ---
 
@@ -106,6 +110,7 @@ The Episode 2 trade itself (Friday 21 Jan 2022, short around 14,811, covered at 
 | Control | Action |
 | :--- | :--- |
 | **Start Point** | Any session in the data (each labelled with the trade the model found), the latest session, or the first bar |
+| **⤵ Top-down** | Walk Weekly → Daily → 1h → 15m → 2m at the current replay time, then play |
 | **Play / Pause** | Toggle continuous real-time bar-by-bar candlestick formation |
 | **Step** | Advance by 1 minute to observe bar dynamics tick-by-tick |
 | **Reset** | Return to the selected start point |

@@ -200,3 +200,49 @@ pub fn identify_daily_draw_on_liquidity(
         DirectionalBias::Neutral => None,
     }
 }
+
+/// Weekly layer as a trader sees it at `as_of`: the bias from COMPLETED weeks, plus the week
+/// that is still forming (Sunday 18:00 open to the last 1m bar at or before `as_of`).
+#[derive(Debug, Clone)]
+pub struct WeeklyContext {
+    pub bias: DirectionalBias,
+    pub reason: String,
+    /// Open and current price of the forming week, if a week is in progress at `as_of`.
+    pub forming: Option<(f64, f64)>,
+    /// The direction setups may be taken in, or `None` (no trade) when the forming week does
+    /// not agree with the bias, there is no bias, or no week is in progress.
+    pub trade_direction: Option<DirectionalBias>,
+    pub summary: String,
+}
+
+/// Episode 2: "you're looking for a likely movement higher or lower based on the weekly candle
+/// ... that sets your initial bias for the week", and on the trade day "the entire week has been
+/// bearish". The bias comes from completed weeks; setups are only taken while the forming week is
+/// actually expanding that way (bearish: trading below its open; bullish: above it). Both parts
+/// use only data that exists at `as_of`.
+pub fn weekly_context_as_of(weekly_all: &[Candle], candles_1m: &[Candle], as_of: i64) -> WeeklyContext {
+    let (bias, reason) = weekly_bias_as_of(weekly_all, as_of);
+    let visible = MarketDataLoader::session_candles_as_of(weekly_all, candles_1m, as_of);
+    let forming = visible
+        .last()
+        .filter(|w| MarketDataLoader::week_close_time(w.time) > as_of)
+        .map(|w| (w.open, w.close));
+
+    let (trade_direction, summary) = match (bias, forming) {
+        (DirectionalBias::Neutral, _) => (None, "No weekly bias: no setups".to_string()),
+        (_, None) => (None, "No week in progress: no setups".to_string()),
+        (DirectionalBias::Bearish, Some((open, now))) if now < open => (
+            Some(DirectionalBias::Bearish),
+            format!("Bearish bias confirmed: this week is trading below its open ({now:.2} < {open:.2}); short setups only"),
+        ),
+        (DirectionalBias::Bullish, Some((open, now))) if now > open => (
+            Some(DirectionalBias::Bullish),
+            format!("Bullish bias confirmed: this week is trading above its open ({now:.2} > {open:.2}); long setups only"),
+        ),
+        (b, Some((open, now))) => (
+            None,
+            format!("{b:?} bias not confirmed: this week is at {now:.2} vs its open {open:.2}; standing aside"),
+        ),
+    };
+    WeeklyContext { bias, reason, forming, trade_direction, summary }
+}

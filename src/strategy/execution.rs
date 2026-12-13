@@ -195,14 +195,15 @@ pub fn sweep_leg_extreme(candles: &[Candle], sweep: &LiquiditySweepEvent, end_ti
 /// - Stop: beyond the sweep-leg extreme (sweep candle through the displacement candle) plus a
 ///   volatility buffer.
 /// - Target: the nearest UNMITIGATED opposing imbalance beyond the 50% level (for shorts, the
-///   highest-topped untouched bullish gap below it; its top is the target). Falls back to the
-///   daily draw on liquidity if none exists.
+///   highest-topped untouched bullish gap below it; its top is the target). If there is none,
+///   the "opposite low" of the homework slide: the nearest untaken 2m swing low below the 50%
+///   level (sell stops), else the dealing-range low. Targets therefore stay inside the day's
+///   range; the far-away daily draw is a bias filter, not a take-profit.
 pub fn evaluate_execution_entry(
     candles: &[Candle],
     sweep: &LiquiditySweepEvent,
     mss: &MarketStructureShift,
     fvg: &FairValueGap,
-    daily_target_price: f64,
 ) -> Option<ExecutionSignal> {
     let d = candles.iter().position(|c| c.time == fvg.candle_time)?;
     let c3_idx = d + 1;
@@ -240,9 +241,10 @@ pub fn evaluate_execution_entry(
                 }
             }
         }
+        // No untouched imbalance: the opposite low (sell stops) is the objective instead.
         let take_profit = target_imbalance
             .map(|(top, _)| top)
-            .unwrap_or(daily_target_price);
+            .unwrap_or_else(|| opposite_swing(asof, equilibrium_50, true).unwrap_or(day_low));
 
         // Fill: first candle after the FVG completes that trades up into the gap.
         let mut entry_candle = None;
@@ -324,9 +326,10 @@ pub fn evaluate_execution_entry(
                 }
             }
         }
+        // No untouched imbalance: the opposite high (buy stops) is the objective instead.
         let take_profit = target_imbalance
             .map(|(_, bottom)| bottom)
-            .unwrap_or(daily_target_price);
+            .unwrap_or_else(|| opposite_swing(asof, equilibrium_50, false).unwrap_or(day_high));
 
         let mut entry_candle = None;
         for c in &candles[c3_idx + 1..] {
@@ -386,5 +389,60 @@ pub fn evaluate_execution_entry(
             marks,
             target_imbalance,
         })
+    }
+}
+
+/// Nearest untaken 3-candle swing point beyond `level`: for `below` = true the highest swing low
+/// under `level` that no later candle has traded through (resting sell stops), mirrored for
+/// swing highs above it. Only the supplied (as-of) candles are used.
+fn opposite_swing(candles: &[Candle], level: f64, below: bool) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for i in 1..candles.len().saturating_sub(1) {
+        let (a, b, c) = (&candles[i - 1], &candles[i], &candles[i + 1]);
+        let (is_swing, price) = if below {
+            (b.low < a.low && b.low < c.low && b.low < level, b.low)
+        } else {
+            (b.high > a.high && b.high > c.high && b.high > level, b.high)
+        };
+        if !is_swing {
+            continue;
+        }
+        let untaken = candles[i + 1..].iter().all(|x| if below { x.low > price } else { x.high < price });
+        if untaken && best.map_or(true, |p| if below { price > p } else { price < p }) {
+            best = Some(price);
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opposite_swing;
+    use crate::types::Candle;
+
+    fn bar(t: i64, high: f64, low: f64) -> Candle {
+        Candle { time: t, open: low, high, low, close: high, volume: 0.0 }
+    }
+
+    #[test]
+    fn opposite_swing_is_the_nearest_untaken_low_below_the_level() {
+        // Swing lows: 100, 95 (later taken by 94), 94 and 98 (both untaken).
+        let c = vec![
+            bar(0, 110.0, 101.0),
+            bar(1, 108.0, 100.0),
+            bar(2, 109.0, 102.0),
+            bar(3, 104.0, 95.0),
+            bar(4, 106.0, 97.0),
+            bar(5, 105.0, 94.0),
+            bar(6, 107.0, 99.0),
+            bar(7, 106.0, 98.0),
+            bar(8, 108.0, 99.5),
+        ];
+        // Below 99.9 the untaken swing lows are 94 and 98; the nearest (highest) is 98.
+        assert_eq!(opposite_swing(&c, 99.9, true), Some(98.0));
+        // Swing highs above 108.5: 110 is not a swing (first bar); 109 is, and still untaken.
+        assert_eq!(opposite_swing(&c, 108.5, false), Some(109.0));
+        // Nothing qualifies far away.
+        assert_eq!(opposite_swing(&c, 90.0, true), None);
     }
 }

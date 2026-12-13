@@ -1,32 +1,34 @@
-//! Runs the Episode 2 model over every trading session in a dataset.
+//! Runs the Episode 2 model over every trading session in a dataset, as a replay.
 //!
-//! Nothing here knows about a particular date, contract or price: each session is evaluated
-//! with only the data that existed at the time (weekly bias from completed weeks, daily draw
-//! as of the morning), then the resulting trade is walked forward on 1-minute bars to see
-//! whether the stop or the target was hit first. This is ICT's Episode 2 homework: "look for
-//! breaks in market structure, then an imbalance; determine where the opposite high or low
-//! resides, then log and backtest the number of handles".
+//! Each session is stepped through minute by minute with exactly the function the live chart
+//! uses ([`compute_dynamic_ict_levels`]), so at every step the model only sees bars that had
+//! already printed: the weekly and daily candles still forming are rebuilt from the 1-minute bars
+//! up to that minute, and 2-minute structure only uses completed 2-minute candles. The first
+//! minute a signal exists is the trade; it is then walked forward on 1-minute bars to see whether
+//! the stop or the target was hit first. Nothing here knows about a particular date or price.
+//!
+//! This is ICT's Episode 2 homework: "look for breaks in market structure, then an imbalance;
+//! determine where the opposite high or low resides, then log and backtest the handles".
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-use super::bias::completed_weeks;
-use super::run_ict_pipeline;
+use super::compute_dynamic_ict_levels;
 use crate::data::MarketDataLoader;
 use crate::types::{Candle, DirectionalBias, TradeMark};
 
-/// Minutes after New York midnight: the window a session must trade in to be scanned
-/// (08:30-12:00, the window the liquidity layer looks for sweeps in).
+/// New York minutes after midnight: the morning window a whole setup (stop hunt, structure
+/// shift, fill) must complete inside. ICT watches 08:30-11:00 but his own Episode 2 trade fills
+/// at 11:34, so the window ends at 12:00; nothing that fills at or after noon is taken.
 pub const SCAN_WINDOW_START_MIN: u32 = 8 * 60 + 30;
 pub const SCAN_WINDOW_END_MIN: u32 = 12 * 60;
 
-/// Higher-timeframe context (weekly bias, daily draw) is read as of this New York time,
-/// one minute before the morning window opens.
-const CONTEXT_HOUR: u32 = 8;
-const CONTEXT_MINUTE: u32 = 29;
-
 /// Open trades are closed at this New York time if neither stop nor target was hit.
 const FLATTEN_HOUR: u32 = 16;
+
+/// Days of 1m history handed to each replay step: enough to rebuild the forming week (at most
+/// 6 days old at the session) and the overnight range.
+const HISTORY_DAYS: i64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TradeOutcome {
@@ -56,6 +58,9 @@ pub struct SessionTrade {
 pub struct SessionResult {
     pub date: NaiveDate,
     pub weekly_bias: DirectionalBias,
+    /// Weekly layer verdict at the last evaluated minute (confirmed direction or why not).
+    pub weekly_context: String,
+    pub trade_direction: Option<DirectionalBias>,
     pub daily_draw: Option<f64>,
     pub buyside_pool: Option<f64>,
     pub sellside_pool: Option<f64>,
@@ -65,7 +70,16 @@ pub struct SessionResult {
     pub marks: Vec<TradeMark>,
 }
 
-/// Evaluates one session. Returns `None` if the dataset has no bars for it.
+fn parse_bias(s: &str) -> DirectionalBias {
+    match s {
+        "BEARISH" => DirectionalBias::Bearish,
+        "BULLISH" => DirectionalBias::Bullish,
+        _ => DirectionalBias::Neutral,
+    }
+}
+
+/// Replays one session from 08:30 to 12:00 New York, minute by minute. Returns `None` if the
+/// dataset has no bars for it.
 pub fn scan_session(
     all_1m: &[Candle],
     weekly_all: &[Candle],
@@ -73,48 +87,60 @@ pub fn scan_session(
     date: NaiveDate,
 ) -> Option<SessionResult> {
     let (start, end) = MarketDataLoader::session_bounds(date)?;
-    let context_time = MarketDataLoader::ny_clock(date, CONTEXT_HOUR, CONTEXT_MINUTE)?;
+    let window_start = MarketDataLoader::ny_clock(date, SCAN_WINDOW_START_MIN / 60, SCAN_WINDOW_START_MIN % 60)?;
+    let window_end = MarketDataLoader::ny_clock(date, SCAN_WINDOW_END_MIN / 60, SCAN_WINDOW_END_MIN % 60)?;
     let flatten_time = MarketDataLoader::ny_clock(date, FLATTEN_HOUR, 0)?;
 
-    let lo = all_1m.partition_point(|c| c.time < start);
+    let lo = all_1m.partition_point(|c| c.time < start - HISTORY_DAYS * 86_400);
     let hi = all_1m.partition_point(|c| c.time <= end);
-    let session = &all_1m[lo..hi];
-    if session.is_empty() {
+    let history = &all_1m[lo..hi];
+    if all_1m[all_1m.partition_point(|c| c.time < start)..hi].is_empty() {
         return None;
     }
 
-    let weekly = completed_weeks(weekly_all, context_time);
-    let daily = MarketDataLoader::session_candles_as_of(daily_all, all_1m, context_time);
-    let result = run_ict_pipeline(
-        &weekly,
-        &daily,
-        &MarketDataLoader::aggregate_interval(session, 3600),
-        &MarketDataLoader::aggregate_interval(session, 900),
-        &MarketDataLoader::aggregate_interval(session, 120),
-        1.5,
-    );
+    // Step the replay clock across every 1m bar of the window, exactly as the chart would.
+    let steps: Vec<i64> = history
+        .iter()
+        .map(|c| c.time)
+        .filter(|&t| t >= window_start && t < window_end)
+        .collect();
+    let mut last = None;
+    for &t in &steps {
+        let levels = compute_dynamic_ict_levels(history, weekly_all, daily_all, t);
+        let fired = levels.has_signal;
+        last = Some(levels);
+        if fired {
+            break;
+        }
+    }
+    let levels = last?;
 
-    let trade = result.execution_signal.as_ref().map(|sig| {
-        resolve_trade(
-            &session[session.partition_point(|c| c.time < sig.time)..],
-            sig.time,
-            sig.is_short,
-            sig.entry_price,
-            sig.stop_loss,
-            sig.take_profit,
-            flatten_time,
-        )
-    });
+    let trade = if levels.has_signal {
+        match (levels.signal_time, levels.signal_is_short, levels.signal_entry, levels.signal_sl, levels.signal_tp) {
+            (Some(time), Some(is_short), Some(entry), Some(stop), Some(target)) => {
+                let from = history.partition_point(|c| c.time < time);
+                Some(resolve_trade(&history[from..], time, is_short, entry, stop, target, flatten_time))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     Some(SessionResult {
         date,
-        weekly_bias: result.weekly_bias,
-        daily_draw: result.daily_dol.as_ref().map(|d| d.target_price),
-        buyside_pool: result.buyside_pool,
-        sellside_pool: result.sellside_pool,
-        sweep: result.sweep_event.as_ref().map(|s| (s.sweep_time, s.swept_level, s.is_buy_side)),
+        weekly_bias: parse_bias(&levels.weekly_bias),
+        weekly_context: levels.weekly_context.clone(),
+        trade_direction: levels.trade_direction.as_deref().map(parse_bias),
+        daily_draw: levels.daily_dol_price,
+        buyside_pool: levels.buyside_liquidity,
+        sellside_pool: levels.sellside_liquidity,
+        sweep: match (levels.sweep_time, levels.sweep_level, levels.is_buy_sweep) {
+            (Some(t), Some(l), Some(b)) => Some((t, l, b)),
+            _ => None,
+        },
+        marks: if trade.is_some() { levels.trade_marks.clone() } else { Vec::new() },
         trade,
-        marks: result.chart_marks,
     })
 }
 

@@ -163,11 +163,11 @@ fn run_scan(config: &AppConfig, all_1m: Vec<Candle>) {
     let opt = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_else(|| "-".into());
 
     println!(
-        "{:<10} {:<4} {:>10} {:>10} {:>10}  {:<11} {:<5} {:>5} {:>10} {:>10} {:>10} {:<6} {:>5} {:>8}",
-        "date", "bias", "draw", "buy_pool", "sell_pool", "sweep", "side", "time", "entry", "stop", "target", "result", "exit", "points"
+        "{:<10} {:<4} {:<4} {:>10} {:>10} {:>10}  {:<16} {:<5} {:>5} {:>10} {:>10} {:>10} {:<6} {:>5} {:>8}",
+        "date", "bias", "week", "draw", "buy_pool", "sell_pool", "sweep", "side", "time", "entry", "stop", "target", "result", "exit", "points"
     );
     let mut rows = vec![
-        "date,weekly_bias,daily_draw,buyside_pool,sellside_pool,sweep_time,sweep_level,sweep_side,trade_time,direction,entry,stop,target,outcome,exit_time,exit_price,points".to_string(),
+        "date,weekly_bias,week_confirms,daily_draw,buyside_pool,sellside_pool,sweep_time,sweep_level,sweep_side,trade_time,direction,entry,stop,target,outcome,exit_time,exit_price,points".to_string(),
     ];
     let (mut wins, mut losses, mut flats, mut total) = (0, 0, 0, 0.0);
     for r in &results {
@@ -203,14 +203,15 @@ fn run_scan(config: &AppConfig, all_1m: Vec<Candle>) {
             None => ("-", "-".into(), "-".into(), "-".into(), "-".into(), "-".into(), "-".into(), "-".into()),
         };
         println!(
-            "{:<10} {:<4} {:>10} {:>10} {:>10}  {:<16} {:<5} {:>5} {:>10} {:>10} {:>10} {:<6} {:>5} {:>8}",
-            r.date, bias, opt(r.daily_draw), opt(r.buyside_pool), opt(r.sellside_pool), sweep, side, time, entry, stop, target, outcome, exit, pts
+            "{:<10} {:<4} {:<4} {:>10} {:>10} {:>10}  {:<16} {:<5} {:>5} {:>10} {:>10} {:>10} {:<6} {:>5} {:>8}",
+            r.date, bias, if r.trade_direction.is_some() { "ok" } else { "no" }, opt(r.daily_draw), opt(r.buyside_pool), opt(r.sellside_pool), sweep, side, time, entry, stop, target, outcome, exit, pts
         );
         let t = r.trade.as_ref();
         rows.push(format!(
-            "{},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.date,
             r.weekly_bias,
+            r.trade_direction.is_some(),
             opt(r.daily_draw),
             opt(r.buyside_pool),
             opt(r.sellside_pool),
@@ -229,9 +230,13 @@ fn run_scan(config: &AppConfig, all_1m: Vec<Candle>) {
         ));
     }
     let trades = wins + losses + flats;
+    let confirmed = results.iter().filter(|r| r.trade_direction.is_some()).count();
+    let swept = results.iter().filter(|r| r.sweep.is_some()).count();
     println!(
-        "\n{} sessions, {} trades: {} target, {} stop, {} flat at 16:00 | net {:+.2} points{}",
+        "\n{} sessions | weekly bias confirmed by the forming week on {} | stop hunt on {} | {} trades: {} target, {} stop, {} flat at 16:00 | net {:+.2} points{}",
         results.len(),
+        confirmed,
+        swept,
         trades,
         wins,
         losses,
@@ -259,16 +264,6 @@ async fn serve(config: AppConfig, all_1m_candles: Vec<Candle>) {
         daily_candles_all.len()
     );
 
-    // Every session in the data is scanned once up front. Marks are revealed by the chart only
-    // as replay time passes them, so this does not leak the future into the replay.
-    let sessions = scan_all(&all_1m_candles, &weekly_candles_all, &daily_candles_all);
-    let marks = collect_marks(&sessions);
-    info!(
-        "Scanned {} sessions, {} with a trade.",
-        sessions.len(),
-        sessions.iter().filter(|s| s.trade.is_some()).count()
-    );
-
     let (replay_engine, _) = ReplayEngine::new(
         all_1m_candles.clone(),
         weekly_candles_all.clone(),
@@ -281,11 +276,35 @@ async fn serve(config: AppConfig, all_1m_candles: Vec<Candle>) {
         all_1m_candles,
         weekly_candles_all,
         daily_candles_all,
-        marks,
-        sessions,
+        marks: Vec::new(),
+        sessions: Vec::new(),
         replay_engine: replay_engine.clone(),
         config,
     }));
+
+    // Every session is replayed minute by minute in the background (the same as-of code the chart
+    // uses), so the dashboard is usable immediately. Marks are revealed by the chart only as
+    // replay time passes them, so this does not leak the future into the replay.
+    let scan_state = shared_state.clone();
+    tokio::spawn(async move {
+        let (all, weekly, daily) = {
+            let s = scan_state.read().await;
+            (s.all_1m_candles.clone(), s.weekly_candles_all.clone(), s.daily_candles_all.clone())
+        };
+        let started = std::time::Instant::now();
+        let sessions = tokio::task::spawn_blocking(move || scan_all(&all, &weekly, &daily))
+            .await
+            .unwrap_or_default();
+        info!(
+            "Replayed {} sessions in {:.1}s: {} with a trade.",
+            sessions.len(),
+            started.elapsed().as_secs_f64(),
+            sessions.iter().filter(|s| s.trade.is_some()).count()
+        );
+        let mut s = scan_state.write().await;
+        s.marks = collect_marks(&sessions);
+        s.sessions = sessions;
+    });
 
     // 4. Background Replay Loop
     let bg_state = shared_state.clone();

@@ -197,6 +197,38 @@
             height: calc(100% - 86px - 28px);
         }
 
+        /* Top-down walkthrough: Weekly -> Daily -> 1h -> 15m -> 2m, read from the replay clock */
+        #topdown-panel {
+            position: fixed;
+            top: 98px;
+            left: 16px;
+            width: 400px;
+            z-index: 60;
+            background: rgba(19, 23, 34, 0.96);
+            border: 1px solid #2962ff;
+            border-radius: 6px;
+            padding: 12px 14px;
+            font-size: 12px;
+            color: #d1d4dc;
+            box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+            display: none;
+        }
+        #topdown-panel .td-steps { display: flex; gap: 4px; margin-bottom: 8px; }
+        #topdown-panel .td-step {
+            flex: 1; text-align: center; padding: 3px 0; border-radius: 3px;
+            background: #1e222d; color: #787b86; font-weight: 600; font-size: 11px;
+        }
+        #topdown-panel .td-step.done { background: #1b3a2a; color: #26a69a; }
+        #topdown-panel .td-step.active { background: #2962ff; color: #fff; }
+        #topdown-panel .td-title { font-size: 13px; font-weight: 700; color: #fff; margin-bottom: 6px; }
+        #topdown-panel .td-body { line-height: 1.5; margin-bottom: 10px; }
+        #topdown-panel .td-body b { color: #fff; }
+        #topdown-panel .td-verdict { margin-top: 6px; padding: 5px 8px; border-radius: 3px; background: #1e222d; }
+        #topdown-panel .td-verdict.go { border-left: 3px solid #26a69a; }
+        #topdown-panel .td-verdict.stop { border-left: 3px solid #f23645; }
+        #topdown-panel .td-actions { display: flex; gap: 6px; align-items: center; }
+        #topdown-panel .td-timer { margin-left: auto; color: #787b86; font-size: 11px; }
+
         #journal-panel {
             width: 100%;
             height: 145px;
@@ -312,6 +344,9 @@
             <button class="btn" onclick="resetReplay()" title="Reset to Replay Start">
                 ↺ Reset
             </button>
+            <button class="btn" onclick="startTopDown()" title="Walk Weekly → Daily → 1h → 15m → 2m at the current replay time">
+                ⤵ Top-down
+            </button>
             
             <div style="border-left: 1px solid #2a2e39; height: 16px; margin: 0 4px;"></div>
             
@@ -334,15 +369,15 @@
     <div id="hud-bar">
         <div class="hud-item">
             <span class="hud-label">Layer 1 (Weekly Bias):</span>
-            <span class="badge badge-bearish" id="hud-weekly-bias">BEARISH</span>
+            <span class="badge" id="hud-weekly-bias">--</span>
         </div>
         <div class="hud-item">
             <span class="hud-label">Layer 2 (Daily DOL):</span>
-            <span class="badge" id="hud-daily-dol" style="color: #ff8a80;">Sell-Side Liquidity: 14,366.75</span>
+            <span class="badge" id="hud-daily-dol" style="color: #ff8a80;">--</span>
         </div>
         <div class="hud-item">
             <span class="hud-label">Active Setup:</span>
-            <span class="badge" id="hud-setup" style="color: #90caf9;">15m Buy Stop Hunt &rarr; 2m Bearish FVG Retest</span>
+            <span class="badge" id="hud-setup" style="color: #90caf9;">--</span>
         </div>
         <div class="hud-item">
             <div class="status-pill" id="time-display">Time: Loading...</div>
@@ -351,6 +386,24 @@
     </div>
 
     <div id="tv_chart_container"></div>
+
+    <div id="topdown-panel">
+        <div class="td-steps">
+            <div class="td-step" data-step="0">1W</div>
+            <div class="td-step" data-step="1">1D</div>
+            <div class="td-step" data-step="2">1h</div>
+            <div class="td-step" data-step="3">15m</div>
+            <div class="td-step" data-step="4">2m</div>
+        </div>
+        <div class="td-title" id="td-title"></div>
+        <div class="td-body" id="td-body"></div>
+        <div class="td-actions">
+            <button class="btn" onclick="topDownNext()">Next &rarr;</button>
+            <button class="btn" onclick="topDownFinish()">Skip to 2m</button>
+            <label style="font-size: 11px; color: #787b86;"><input type="checkbox" id="td-autoplay" checked> play at 2m</label>
+            <span class="td-timer" id="td-timer"></span>
+        </div>
+    </div>
 
     <!-- Live Autonomous Strategy Journal & Audit Log Console -->
     <div id="journal-panel">
@@ -509,10 +562,9 @@
                 body: JSON.stringify({ action: 'SetStartPoint', payload: point })
             }).then(() => {
                 if (window.tvWidget) {
-                    const targetResolution = (point === 'first') ? '1W' : '2';
-                    switchTimeframe(targetResolution);
-                    window.tvWidget.activeChart().resetData();
+                    try { window.tvWidget.activeChart().resetData(); } catch (e) {}
                 }
+                startTopDown();
             });
         }
 
@@ -522,8 +574,12 @@
         function switchTimeframe(tf) {
             currentInterval = tf;
             updateTfButtons(tf);
-            if (window.tvWidget && window.tvWidget.activeChart()) {
-                window.tvWidget.activeChart().setResolution(tf);
+            try {
+                if (window.tvWidget && window.tvWidget.activeChart()) {
+                    window.tvWidget.activeChart().setResolution(tf);
+                }
+            } catch (e) {
+                // Chart not ready (or charting library missing): the walkthrough text still works.
             }
         }
 
@@ -609,6 +665,7 @@
                 const res = await fetch('/api/ict/levels');
                 if (res.ok) {
                     latestIctLevels = await res.json();
+                    updateSetupHud(latestIctLevels);
                     if (latestIctLevels.journal_logs) {
                         updateJournalUI(latestIctLevels.journal_logs);
                     }
@@ -746,11 +803,138 @@
         }
 
         // Initialize TradingView Widget
+        // ---- Top-down walkthrough ------------------------------------------------------------
+        // Every step reads /api/ict/levels at the CURRENT replay time, so it describes only what a
+        // trader could see then: completed weeks for the bias, the forming week/day as printed so
+        // far, the overnight range, and no future candles.
+        const TOPDOWN_STEPS = ['1W', '1D', '60', '15', '2'];
+        const TOPDOWN_SECONDS = 7;
+        let topDownStep = -1;
+        let topDownTimer = null;
+        let topDownLevels = null;
+
+        const fmt = (v) => (v === null || v === undefined) ? '-' : Number(v).toFixed(2);
+        const nyTime = (t) => t ? new Date(t * 1000).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hour12: false }) : '-';
+
+        function updateSetupHud(l) {
+            if (!l) return;
+            const el = document.getElementById('hud-setup');
+            if (!l.trade_direction) {
+                el.innerText = 'Standing aside: weekly bias not confirmed';
+            } else if (l.has_signal) {
+                el.innerText = `${l.signal_is_short ? 'SHORT' : 'LONG'} ${fmt(l.signal_entry)} | SL ${fmt(l.signal_sl)} | TP ${fmt(l.signal_tp)}`;
+            } else if (l.sweep_time) {
+                el.innerText = `${l.is_buy_sweep ? 'Buy' : 'Sell'} stops swept at ${nyTime(l.sweep_time)} → waiting for 2m BMS + FVG`;
+            } else {
+                const side = l.trade_direction === 'BEARISH' ? 'buy stops ' + fmt(l.buyside_liquidity) : 'sell stops ' + fmt(l.sellside_liquidity);
+                el.innerText = `${l.trade_direction === 'BEARISH' ? 'Shorts' : 'Longs'} only → waiting for a run on ${side}`;
+            }
+        }
+
+        function topDownContent(step, l) {
+            const dir = l.trade_direction;
+            const verdict = (ok, text) => `<div class="td-verdict ${ok ? 'go' : 'stop'}">${text}</div>`;
+            switch (step) {
+                case 0: return {
+                    title: 'Weekly: which way should this week expand?',
+                    body: `Bias from completed weeks: <b>${l.weekly_bias}</b><br>${l.weekly_bias_reason}<br>` +
+                          `This week so far (still forming): open <b>${fmt(l.week_open)}</b>, now <b>${fmt(l.week_price)}</b>` +
+                          verdict(!!dir, l.weekly_context)
+                };
+                case 1: return {
+                    title: 'Daily: where is price being drawn?',
+                    body: l.daily_dol_label
+                        ? `Draw on liquidity: <b>${l.daily_dol_label}</b><br>Today's daily candle is still forming; only its printed part is used.` +
+                          verdict(!!dir, dir ? `Expect price to gravitate toward ${fmt(l.daily_dol_price)}.` : 'No confirmed weekly direction, so no trade today regardless of the draw.')
+                        : 'No old daily high/low in the direction of the bias.' + verdict(false, 'No daily draw: no setups today.')
+                };
+                case 2: return {
+                    title: '1 hour: frame the overnight range',
+                    body: `Overnight (18:00 → 08:30 New York): high <b>${fmt(l.overnight_high)}</b>, low <b>${fmt(l.overnight_low)}</b>.<br>` +
+                          (dir === 'BEARISH'
+                            ? 'Bearish: expect a drop through the low first (the "sucker drop" that traps breakout shorts), then a run on the buy stops above the high.'
+                            : dir === 'BULLISH'
+                              ? 'Bullish: expect a pop through the high first (trapping breakout buyers), then a run on the sell stops below the low.'
+                              : 'No confirmed direction: the range is noted, but no setup will be taken.')
+                };
+                case 3: return {
+                    title: '15 minute: mark the stop pools',
+                    body: `Buy stops (buy-side liquidity): <b>${fmt(l.buyside_liquidity)}</b><br>Sell stops (sell-side liquidity): <b>${fmt(l.sellside_liquidity)}</b><br>` +
+                          (l.sweep_time
+                            ? verdict(true, `${l.is_buy_sweep ? 'Buy' : 'Sell'} stops at ${fmt(l.sweep_level)} already swept at ${nyTime(l.sweep_time)}.`)
+                            : verdict(!!dir, dir ? 'Waiting for the stop hunt inside 08:30-12:00 New York.' : 'Standing aside.'))
+                };
+                default: return {
+                    title: '2 minute: wait for the entry',
+                    body: 'After the stop hunt: a break in market structure, then a fair value gap in premium (shorts) or discount (longs). ' +
+                          'Entry on the return into the gap; stop beyond the sweep; target the opposing imbalance below/above the 50% level.' +
+                          (l.has_signal
+                            ? verdict(true, `${l.signal_is_short ? 'SHORT' : 'LONG'} at ${fmt(l.signal_entry)} | SL ${fmt(l.signal_sl)} | TP ${fmt(l.signal_tp)}`)
+                            : verdict(!!dir, dir ? 'No entry yet. Candles now form bar by bar.' : 'Standing aside today; replay still runs for study.'))
+                };
+            }
+        }
+
+        function renderTopDown() {
+            const panel = document.getElementById('topdown-panel');
+            panel.style.display = 'block';
+            document.querySelectorAll('#topdown-panel .td-step').forEach(el => {
+                const i = Number(el.dataset.step);
+                el.className = 'td-step' + (i < topDownStep ? ' done' : i === topDownStep ? ' active' : '');
+            });
+            const c = topDownContent(topDownStep, topDownLevels || {});
+            document.getElementById('td-title').innerText = c.title;
+            document.getElementById('td-body').innerHTML = c.body;
+            switchTimeframe(TOPDOWN_STEPS[topDownStep]);
+        }
+
+        function tickTopDown(remaining) {
+            clearTimeout(topDownTimer);
+            document.getElementById('td-timer').innerText = `next in ${remaining}s`;
+            topDownTimer = setTimeout(() => remaining > 1 ? tickTopDown(remaining - 1) : topDownNext(), 1000);
+        }
+
+        async function startTopDown() {
+            clearTimeout(topDownTimer);
+            try {
+                topDownLevels = await fetch('/api/ict/levels').then(r => r.json());
+                updateSetupHud(topDownLevels);
+            } catch (e) {
+                topDownLevels = null;
+            }
+            // Pause the tape while reading the higher timeframes.
+            if (isPlaying) togglePlayPause();
+            topDownStep = 0;
+            renderTopDown();
+            tickTopDown(TOPDOWN_SECONDS);
+        }
+
+        function topDownNext() {
+            if (topDownStep < 0) return;
+            if (topDownStep >= TOPDOWN_STEPS.length - 1) return topDownFinish();
+            topDownStep += 1;
+            renderTopDown();
+            tickTopDown(TOPDOWN_SECONDS);
+        }
+
+        function topDownFinish() {
+            clearTimeout(topDownTimer);
+            topDownStep = -1;
+            document.getElementById('topdown-panel').style.display = 'none';
+            switchTimeframe('2');
+            if (document.getElementById('td-autoplay').checked && !isPlaying) togglePlayPause();
+        }
+
         // Replay start points come from the data: every scanned session, newest first, labelled
         // with the trade the model found that day (if any).
         async function loadSessions() {
             try {
                 const sessions = await fetch('/api/sessions').then(r => r.json());
+                if (sessions.length === 0) {
+                    // The server is still replaying every session in the background.
+                    setTimeout(loadSessions, 2000);
+                    return;
+                }
                 const select = document.getElementById('start-point-select');
                 const current = select.value;
                 for (const s of sessions) {
@@ -853,6 +1037,11 @@
                 }
             };
 
+            if (typeof TradingView === 'undefined') {
+                console.error('TradingView charting library not found in /charting_library/');
+                startTopDown();
+                return;
+            }
             window.tvWidget = new TradingView.widget({
                 fullscreen: false,
                 autosize: true,
@@ -891,6 +1080,7 @@
             });
 
             window.tvWidget.onChartReady(() => {
+                startTopDown();
                 const chart = window.tvWidget.activeChart();
                 if (chart) {
                     chart.onIntervalChanged().subscribe(null, (interval) => {

@@ -168,7 +168,7 @@ fn bullish_path_mirrors_the_bearish_path() {
         &c2, &[hi_pool.clone()], &[lo_pool.clone()], Some(&DirectionalBias::Bearish),
     ).expect("bearish sweep");
     let (mss_b, fvg_b) = detect_market_structure_shift(&c2, &sw_b).expect("bearish MSS");
-    let sig_b = evaluate_execution_entry(&c2, &sw_b, &mss_b, &fvg_b, 14367.8).expect("short signal");
+    let sig_b = evaluate_execution_entry(&c2, &sw_b, &mss_b, &fvg_b).expect("short signal");
 
     // Mirrored data and pools.
     let m2: Vec<Candle> = c2.iter().map(|c| Candle {
@@ -183,7 +183,7 @@ fn bullish_path_mirrors_the_bearish_path() {
         &m2, &[m_buy], &[m_sell], Some(&DirectionalBias::Bullish),
     ).expect("bullish sweep");
     let (mss_m, fvg_m) = detect_market_structure_shift(&m2, &sw_m).expect("bullish MSS");
-    let sig_m = evaluate_execution_entry(&m2, &sw_m, &mss_m, &fvg_m, C - 14367.8).expect("long signal");
+    let sig_m = evaluate_execution_entry(&m2, &sw_m, &mss_m, &fvg_m).expect("long signal");
 
     assert!(!sw_m.is_buy_side && sw_b.is_buy_side);
     assert_eq!(sw_m.sweep_time, sw_b.sweep_time);
@@ -352,4 +352,43 @@ fn in_progress_session_candles_never_contain_future_prices() {
     assert!(wk.low > 14408.5 && (wk.close - 14411.0).abs() > 100.0, "week in progress leaks the future");
     let done = f.weekly.iter().find(|c| c.time == ny_at(2022, 1, 9, 18, 0)).unwrap();
     assert_eq!(weekly.iter().find(|c| c.time == done.time).unwrap().close, done.close);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Top-down gating: the forming week must agree with the weekly bias, using only bars printed so far.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn forming_week_confirms_the_bearish_bias_on_the_trade_day() {
+    let f = fixture();
+    let ctx = super::bias::weekly_context_as_of(&f.weekly, &f.all, ny(9, 29));
+    assert_eq!(ctx.bias, DirectionalBias::Bearish);
+    let (open, now) = ctx.forming.expect("a week is in progress on Friday morning");
+    assert!(now < open, "the week of 17 Jan is trading below its open: {now} vs {open}");
+    assert_eq!(ctx.trade_direction, Some(DirectionalBias::Bearish));
+
+    // The forming week's "now" is the last printed 1m close, not the week's final close.
+    let last_bar = f.all.iter().filter(|c| c.time <= ny(9, 29)).last().unwrap();
+    near(now, last_bar.close, 1e-9, "forming week close = last printed bar");
+}
+
+#[test]
+fn no_setups_when_the_forming_week_disagrees_with_the_bias() {
+    let f = fixture();
+    // Every session where the forming week did not confirm the bias must end with no trade,
+    // and every trade must be in the confirmed direction.
+    for r in super::scan::scan_all(&f.all, &f.weekly, &f.daily) {
+        match (&r.trade_direction, &r.trade) {
+            (None, Some(_)) => panic!("{}: traded without weekly confirmation", r.date),
+            (Some(dir), Some(t)) => {
+                assert_eq!(t.is_short, *dir == DirectionalBias::Bearish, "{}: trade against the week", r.date)
+            }
+            _ => {}
+        }
+        if let Some(t) = &r.trade {
+            // The whole setup completes inside the morning window: fill before noon.
+            let noon = MarketDataLoader::ny_clock(r.date, 12, 0).unwrap();
+            assert!(t.time < noon, "{}: filled at/after noon", r.date);
+        }
+    }
 }
