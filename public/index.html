@@ -424,6 +424,18 @@
 
     <script type="text/javascript">
         const activeSubscribers = {};
+        // Replay time of the newest streamed bar, and which timeframes were just loaded fresh.
+        let lastStreamTime = 0;
+        const freshHistory = {};
+        const lastCacheReset = {};
+
+        // Chart resolution -> the key the server streams it under ("1D" -> "D", "1W" -> "W").
+        function resolutionKey(res) {
+            const r = String(res).toUpperCase();
+            if (r === 'D' || r === '1D') return 'D';
+            if (r === 'W' || r === '1W') return 'W';
+            return r;
+        }
         let isPlaying = false;
         let ws = null;
         let showIctOverlays = true;
@@ -444,9 +456,13 @@
                 try {
                     const msg = JSON.parse(event.data);
                     if (msg.type === 'bar_update') {
+                        // The server streams the forming bar of every timeframe; each chart
+                        // only takes the bar of its own timeframe.
                         const bar = msg.bar;
+                        lastStreamTime = Math.max(lastStreamTime, bar.time);
                         for (const uid in activeSubscribers) {
                             const sub = activeSubscribers[uid];
+                            if (resolutionKey(sub.resolution) !== bar.resolution) continue;
                             sub.callback({
                                 time: bar.time * 1000,
                                 open: bar.open,
@@ -821,6 +837,11 @@
             const el = document.getElementById('hud-setup');
             if (!l.trade_direction) {
                 el.innerText = 'Standing aside: weekly bias not confirmed';
+            } else if (l.has_signal && l.trade_exit) {
+                const t = l.trade_exit;
+                const how = { target: 'target hit', stop: 'stopped out', flat: 'flattened at 16:00' }[String(t.outcome).toLowerCase()] || t.outcome;
+                const pts = (t.points >= 0 ? '+' : '') + t.points.toFixed(2);
+                el.innerText = `${t.is_short ? 'SHORT' : 'LONG'} ${fmt(t.entry)} closed: ${how} at ${fmt(t.exit_price)} (${nyTime(t.exit_time)}), ${pts} pts`;
             } else if (l.has_signal) {
                 el.innerText = `${l.signal_is_short ? 'SHORT' : 'LONG'} ${fmt(l.signal_entry)} | SL ${fmt(l.signal_sl)} | TP ${fmt(l.signal_tp)}`;
             } else if (l.sweep_time) {
@@ -981,6 +1002,7 @@
                 },
                 getBars: (symbolInfo, resolution, periodParams, onHistoryCallback, onErrorCallback) => {
                     const { from, to, countBack, firstDataRequest } = periodParams;
+                    if (firstDataRequest) freshHistory[resolutionKey(resolution)] = true;
                     fetch(`/history?symbol=${symbolInfo.name}&resolution=${resolution}&from=${from}&to=${to}&countBack=${countBack || 500}&firstDataRequest=${firstDataRequest || false}`)
                         .then(r => r.json())
                         .then(data => {
@@ -1013,6 +1035,22 @@
                         resolution: resolution,
                         callback: onRealtimeCallback
                     };
+                    // Coming back to a timeframe, the chart may reuse bars it cached earlier and
+                    // leave a hole up to the replay's current time. If this timeframe's history
+                    // was not just loaded, drop the cache and reload it (at most once a few s).
+                    const key = resolutionKey(resolution);
+                    const fresh = freshHistory[key];
+                    freshHistory[key] = false;
+                    const now = Date.now();
+                    if (!fresh && lastStreamTime > 0 && now - (lastCacheReset[key] || 0) > 3000) {
+                        lastCacheReset[key] = now;
+                        setTimeout(() => {
+                            try {
+                                onResetCacheNeededCallback();
+                                window.tvWidget.activeChart().resetData();
+                            } catch (e) {}
+                        }, 0);
+                    }
                 },
                 unsubscribeBars: (subscriberUID) => {
                     delete activeSubscribers[subscriberUID];

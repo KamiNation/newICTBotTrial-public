@@ -238,6 +238,58 @@ impl MarketDataLoader {
         res
     }
 
+    /// Bar length in seconds of an intraday chart resolution ("1", "2", "15", "60").
+    /// `None` for the session-based "D"/"W" resolutions.
+    fn intraday_seconds(resolution: &str) -> Option<i64> {
+        match resolution {
+            "D" | "1D" | "W" | "1W" => None,
+            other => other.parse::<i64>().ok().filter(|m| *m > 0).map(|m| m * 60),
+        }
+    }
+
+    /// Every chart bar of `resolution` the replay may show at `as_of`: completed bars plus the
+    /// one still forming, built only from 1m bars up to `as_of`. Daily and weekly bars follow
+    /// the CME session and are stamped at New York midnight of the session date.
+    pub fn chart_bars(
+        resolution: &str,
+        candles_1m: &[Candle],
+        weekly: &[Candle],
+        daily: &[Candle],
+        as_of: i64,
+    ) -> Vec<Candle> {
+        let session = match resolution {
+            "D" | "1D" => Some(daily),
+            "W" | "1W" => Some(weekly),
+            _ => None,
+        };
+        if let Some(sessions) = session {
+            return Self::session_candles_as_of(sessions, candles_1m, as_of)
+                .into_iter()
+                .map(|c| Candle { time: Self::session_chart_time(c.time), ..c })
+                .collect();
+        }
+        let visible = &candles_1m[..candles_1m.partition_point(|c| c.time <= as_of)];
+        Self::aggregate_interval(visible, Self::intraday_seconds(resolution).unwrap_or(120))
+    }
+
+    /// The bar of `resolution` that is forming at `as_of` (the last bar of [`Self::chart_bars`]),
+    /// computed without rebuilding the whole series.
+    pub fn chart_forming_bar(
+        resolution: &str,
+        candles_1m: &[Candle],
+        weekly: &[Candle],
+        daily: &[Candle],
+        as_of: i64,
+    ) -> Option<Candle> {
+        let Some(secs) = Self::intraday_seconds(resolution) else {
+            return Self::chart_bars(resolution, candles_1m, weekly, daily, as_of).pop();
+        };
+        let bucket = as_of.div_euclid(secs) * secs;
+        let lo = candles_1m.partition_point(|c| c.time < bucket);
+        let hi = candles_1m.partition_point(|c| c.time <= as_of);
+        Self::aggregate_interval(&candles_1m[lo..hi.max(lo)], secs).pop()
+    }
+
     /// Aggregates daily candles aligned to New York calendar days.
     // ---- CME Globex session helpers -------------------------------------------------------
     // A session "day" runs 18:00 New York on the PREVIOUS calendar day to 17:00 NY, and the

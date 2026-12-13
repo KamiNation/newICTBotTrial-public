@@ -10,7 +10,8 @@
 //! This is ICT's Episode 2 homework: "look for breaks in market structure, then an imbalance;
 //! determine where the opposite high or low resides, then log and backtest the handles".
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, TimeZone};
+use chrono_tz::America::New_York;
 use serde::{Deserialize, Serialize};
 
 use super::compute_dynamic_ict_levels;
@@ -142,6 +143,26 @@ pub fn scan_session(
         marks: if trade.is_some() { levels.trade_marks.clone() } else { Vec::new() },
         trade,
     })
+}
+
+/// How a trade filled at `time` stands at `as_of`: `Some` once it has exited (stop, target, or
+/// flattened at 16:00 New York), `None` while it is still open. Uses only bars up to `as_of`.
+pub fn trade_exit_as_of(
+    all_1m: &[Candle],
+    time: i64,
+    is_short: bool,
+    entry: f64,
+    stop: f64,
+    target: f64,
+    as_of: i64,
+) -> Option<SessionTrade> {
+    let date = chrono::Utc.timestamp_opt(time, 0).single()?.with_timezone(&New_York).date_naive();
+    let flatten_time = MarketDataLoader::ny_clock(date, FLATTEN_HOUR, 0)?;
+    let from = all_1m.partition_point(|c| c.time < time);
+    let to = all_1m.partition_point(|c| c.time <= as_of).max(from);
+    let trade = resolve_trade(&all_1m[from..to], time, is_short, entry, stop, target, flatten_time);
+    let closed = trade.outcome != TradeOutcome::Flat || as_of >= flatten_time;
+    closed.then_some(trade)
 }
 
 /// Walks 1m bars from the fill onward until the stop or target is hit, or `flatten_time`.

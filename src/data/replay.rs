@@ -4,6 +4,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 use tracing::info;
 
+use crate::data::loader::MarketDataLoader;
 use crate::strategy::bias::{identify_daily_draw_on_liquidity, weekly_bias_as_of};
 use crate::types::{Candle, DirectionalBias};
 
@@ -16,7 +17,6 @@ pub struct BarUpdate {
     pub low: f64,
     pub close: f64,
     pub volume: f64,
-    pub is_closed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +47,9 @@ pub enum ReplayCommand {
     SetStartPoint(String), // "latest", "first", "YYYY-MM-DD" or "YYYY-MM-DD HH:MM" (New York)
 }
 
+/// Chart resolutions the replay streams a forming bar for (keys used by the frontend).
+pub const CHART_RESOLUTIONS: [&str; 6] = ["1", "2", "15", "60", "D", "W"];
+
 pub struct ReplayEngine {
     pub all_1m_candles: Vec<Candle>,
     pub weekly_candles_all: Vec<Candle>,
@@ -57,7 +60,6 @@ pub struct ReplayEngine {
     pub speed: f64,
     pub start_point: String,
     pub update_tx: broadcast::Sender<BarUpdate>,
-    pub current_2m_bar: Option<Candle>,
 }
 
 impl ReplayEngine {
@@ -81,7 +83,6 @@ impl ReplayEngine {
             speed: 5.0,
             start_point: String::new(),
             update_tx,
-            current_2m_bar: None,
         };
         if !engine.set_start_point(start_point) {
             engine.set_start_point("latest");
@@ -99,14 +100,15 @@ impl ReplayEngine {
         };
         self.start_point = point.to_string();
         self.is_playing = false;
-        self.current_2m_bar = None;
         self.live_start_index = self.all_1m_candles.partition_point(|c| c.time < target_time);
         self.current_index = self.live_start_index;
         info!("Replay start point '{}' -> timestamp {}", point, target_time);
         true
     }
 
-    /// Advances replay by one step. Updates forming 2m and 15m bars and broadcasts updates.
+    /// Advances the replay by one 1m bar and broadcasts the bar that is forming on every chart
+    /// resolution, built from 1m bars up to the new replay time exactly as `/history` builds
+    /// them, so a live chart and a reloaded chart always show the same candles.
     pub fn step_forward(&mut self) -> Option<(Candle, Option<BarUpdate>)> {
         if self.current_index >= self.all_1m_candles.len() {
             self.is_playing = false;
@@ -116,52 +118,33 @@ impl ReplayEngine {
         let c1m = self.all_1m_candles[self.current_index].clone();
         self.current_index += 1;
 
-        // Form 2-minute bar (align to 120-second boundary)
-        let bar_2m_time = (c1m.time / 120) * 120;
-        let is_second_minute = (c1m.time % 120) >= 60;
-
-        let (bar_2m, is_closed) = match self.current_2m_bar.take() {
-            Some(mut active) if active.time == bar_2m_time => {
-                active.high = active.high.max(c1m.high);
-                active.low = active.low.min(c1m.low);
-                active.close = c1m.close;
-                active.volume += c1m.volume;
-                let closed = is_second_minute;
-                let clone = active.clone();
-                if !closed {
-                    self.current_2m_bar = Some(active);
-                }
-                (clone, closed)
+        let mut update_2m = None;
+        for resolution in CHART_RESOLUTIONS {
+            let Some(bar) = MarketDataLoader::chart_forming_bar(
+                resolution,
+                &self.all_1m_candles,
+                &self.weekly_candles_all,
+                &self.daily_candles_all,
+                c1m.time,
+            ) else {
+                continue;
+            };
+            let update = BarUpdate {
+                resolution: resolution.to_string(),
+                time: bar.time,
+                open: bar.open,
+                high: bar.high,
+                low: bar.low,
+                close: bar.close,
+                volume: bar.volume,
+            };
+            let _ = self.update_tx.send(update.clone());
+            if resolution == "2" {
+                update_2m = Some(update);
             }
-            _ => {
-                let new_bar = Candle {
-                    time: bar_2m_time,
-                    open: c1m.open,
-                    high: c1m.high,
-                    low: c1m.low,
-                    close: c1m.close,
-                    volume: c1m.volume,
-                };
-                let closed = false;
-                self.current_2m_bar = Some(new_bar.clone());
-                (new_bar, closed)
-            }
-        };
+        }
 
-        let update_2m = BarUpdate {
-            resolution: "2".to_string(),
-            time: bar_2m.time,
-            open: bar_2m.open,
-            high: bar_2m.high,
-            low: bar_2m.low,
-            close: bar_2m.close,
-            volume: bar_2m.volume,
-            is_closed,
-        };
-
-        let _ = self.update_tx.send(update_2m.clone());
-
-        Some((c1m, Some(update_2m)))
+        Some((c1m, update_2m))
     }
 
     pub fn get_status(&self) -> ReplayStatus {
@@ -244,7 +227,6 @@ impl ReplayEngine {
     pub fn reset(&mut self) {
         self.current_index = self.live_start_index;
         self.is_playing = false;
-        self.current_2m_bar = None;
         info!("Replay reset to start index {}", self.live_start_index);
     }
 }

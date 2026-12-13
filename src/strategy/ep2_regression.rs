@@ -392,3 +392,56 @@ fn no_setups_when_the_forming_week_disagrees_with_the_bias() {
         }
     }
 }
+
+/// The bar the replay streams for each timeframe is the same bar `/history` would return at
+/// that moment, so a chart watching the replay and a freshly loaded chart agree candle for candle.
+#[test]
+fn streamed_forming_bars_match_history_on_every_timeframe() {
+    let f = fixture();
+    for &(h, m) in &[(8, 0), (10, 17), (11, 33), (11, 34), (16, 59)] {
+        let t = ny(h, m);
+        for res in crate::data::replay::CHART_RESOLUTIONS {
+            let history = MarketDataLoader::chart_bars(res, &f.all, &f.weekly, &f.daily, t);
+            let last = history.last().expect("history up to the replay time");
+            let forming = MarketDataLoader::chart_forming_bar(res, &f.all, &f.weekly, &f.daily, t)
+                .expect("a forming bar");
+            assert_eq!(forming.time, last.time, "{res} at {h:02}:{m:02}: bar time");
+            for (a, b, what) in [
+                (forming.open, last.open, "open"),
+                (forming.high, last.high, "high"),
+                (forming.low, last.low, "low"),
+                (forming.close, last.close, "close"),
+            ] {
+                near(a, b, 1e-9, &format!("{res} at {h:02}:{m:02}: {what}"));
+            }
+        }
+    }
+
+    // The forming week on the morning of 21 Jan opens where the week opened (Sunday 18:00),
+    // not where the replay started, and its low already includes Friday's 10:00 raid.
+    let week = MarketDataLoader::chart_forming_bar("W", &f.all, &f.weekly, &f.daily, ny(11, 33)).unwrap();
+    near(week.open, 15616.8, 0.05, "forming week open");
+    assert!(week.low < 14540.0, "forming week low should include the 10:00 raid, got {}", week.low);
+    let day = MarketDataLoader::chart_forming_bar("D", &f.all, &f.weekly, &f.daily, ny(11, 33)).unwrap();
+    assert!(day.low < 14540.0, "forming day low should include the 10:00 raid, got {}", day.low);
+}
+
+/// The HUD reports the trade as open until the 1m bars reach the target, then as closed.
+#[test]
+fn trade_exit_is_only_known_once_it_has_happened() {
+    let f = fixture();
+    let l = levels_at(11, 40);
+    let (time, is_short, entry, sl, tp) = (
+        l.signal_time.unwrap(),
+        l.signal_is_short.unwrap(),
+        l.signal_entry.unwrap(),
+        l.signal_sl.unwrap(),
+        l.signal_tp.unwrap(),
+    );
+    let exit = |as_of| super::scan::trade_exit_as_of(&f.all, time, is_short, entry, sl, tp, as_of);
+    assert!(exit(ny(11, 40)).is_none(), "still open at 11:40");
+    let closed = exit(ny(12, 0)).expect("closed by noon");
+    assert_eq!(closed.outcome, super::scan::TradeOutcome::Target);
+    near(closed.exit_price, 14677.0, 0.05, "exit at the target");
+    assert!(exit(closed.exit_time - 60).is_none(), "not closed the minute before it exits");
+}

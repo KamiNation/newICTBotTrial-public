@@ -5,7 +5,7 @@ pub mod types;
 
 use chrono::TimeZone;
 use config::{AppConfig, Command};
-use strategy::scan::{collect_marks, scan_all, SessionResult, TradeOutcome};
+use strategy::scan::{collect_marks, scan_all, trade_exit_as_of, SessionResult, SessionTrade, TradeOutcome};
 use types::DirectionalBias;
 
 use axum::{
@@ -460,61 +460,13 @@ async fn udf_history_handler(
         eng.get_status().current_time
     };
 
-    let base_candles = match query.resolution.as_str() {
-        "1" => {
-            s.all_1m_candles
-                .iter()
-                .filter(|c| c.time <= current_replay_time)
-                .cloned()
-                .collect()
-        }
-        "2" => {
-            let filtered: Vec<Candle> = s.all_1m_candles
-                .iter()
-                .filter(|c| c.time <= current_replay_time)
-                .cloned()
-                .collect();
-            MarketDataLoader::aggregate_interval(&filtered, 120)
-        }
-        "15" => {
-            let filtered: Vec<Candle> = s.all_1m_candles
-                .iter()
-                .filter(|c| c.time <= current_replay_time)
-                .cloned()
-                .collect();
-            MarketDataLoader::aggregate_interval(&filtered, 900)
-        }
-        "60" => {
-            let filtered: Vec<Candle> = s.all_1m_candles
-                .iter()
-                .filter(|c| c.time <= current_replay_time)
-                .cloned()
-                .collect();
-            MarketDataLoader::aggregate_interval(&filtered, 3600)
-        }
-        // Engine candles are stamped at the real session open; the chart gets NY midnight of the
-        // session date, exactly the timestamps it received before the session-boundary fix.
-        "D" | "1D" => {
-            MarketDataLoader::session_candles_as_of(&s.daily_candles_all, &s.all_1m_candles, current_replay_time)
-                .into_iter()
-                .map(|c| Candle { time: MarketDataLoader::session_chart_time(c.time), ..c })
-                .collect()
-        }
-        "W" | "1W" => {
-            MarketDataLoader::session_candles_as_of(&s.weekly_candles_all, &s.all_1m_candles, current_replay_time)
-                .into_iter()
-                .map(|c| Candle { time: MarketDataLoader::session_chart_time(c.time), ..c })
-                .collect()
-        }
-        _ => {
-            let filtered: Vec<Candle> = s.all_1m_candles
-                .iter()
-                .filter(|c| c.time <= current_replay_time)
-                .cloned()
-                .collect();
-            MarketDataLoader::aggregate_interval(&filtered, 120)
-        }
-    };
+    let base_candles = MarketDataLoader::chart_bars(
+        &query.resolution,
+        &s.all_1m_candles,
+        &s.weekly_candles_all,
+        &s.daily_candles_all,
+        current_replay_time,
+    );
 
     let filtered: Vec<&Candle> = base_candles
         .iter()
@@ -638,9 +590,17 @@ async fn replay_control_handler(
     Json(eng.get_status())
 }
 
+/// The model's levels at the replay time, plus the trade's exit once it has happened.
+#[derive(Serialize)]
+struct LevelsResponse {
+    #[serde(flatten)]
+    levels: DynamicIctLevels,
+    trade_exit: Option<SessionTrade>,
+}
+
 async fn ict_levels_handler(
     State(state): State<Arc<RwLock<AppState>>>,
-) -> Json<DynamicIctLevels> {
+) -> Json<LevelsResponse> {
     let s = state.read().await;
     let current_replay_time = {
         let eng = s.replay_engine.read().await;
@@ -654,7 +614,14 @@ async fn ict_levels_handler(
         current_replay_time,
     );
 
-    Json(levels)
+    let trade_exit = match (levels.signal_time, levels.signal_is_short, levels.signal_entry, levels.signal_sl, levels.signal_tp) {
+        (Some(time), Some(is_short), Some(entry), Some(stop), Some(target)) => {
+            trade_exit_as_of(&s.all_1m_candles, time, is_short, entry, stop, target, current_replay_time)
+        }
+        _ => None,
+    };
+
+    Json(LevelsResponse { levels, trade_exit })
 }
 
 async fn ict_indicators_handler(
