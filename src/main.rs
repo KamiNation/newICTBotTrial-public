@@ -1,6 +1,12 @@
+pub mod config;
 pub mod data;
 pub mod strategy;
 pub mod types;
+
+use chrono::TimeZone;
+use config::{AppConfig, Command};
+use strategy::scan::{collect_marks, scan_all, SessionResult, TradeOutcome};
+use types::DirectionalBias;
 
 use axum::{
     extract::{
@@ -20,7 +26,7 @@ use tower_http::services::ServeDir;
 use tracing::info;
 
 use data::{MarketDataLoader, ReplayCommand, ReplayEngine, ReplayStatus};
-use strategy::{compute_dynamic_ict_levels, run_ict_pipeline, DynamicIctLevels};
+use strategy::{compute_dynamic_ict_levels, DynamicIctLevels};
 use types::{Candle, ChartIndicator, JournalEvent, TradeMark};
 
 #[derive(Clone)]
@@ -29,8 +35,9 @@ pub struct AppState {
     pub weekly_candles_all: Vec<Candle>,
     pub daily_candles_all: Vec<Candle>,
     pub marks: Vec<TradeMark>,
+    pub sessions: Vec<SessionResult>,
     pub replay_engine: Arc<RwLock<ReplayEngine>>,
-    pub cutoff_time: i64,
+    pub config: AppConfig,
 }
 
 #[derive(Deserialize)]
@@ -108,75 +115,176 @@ pub struct UdfMarksResponse {
     pub min_size: Vec<u32>,
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt::init();
+fn main() {
+    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
 
-    info!("Initializing Decoupled System: CME NQ Replay & ICT Bot Engine...");
-
-    // 1. Ingest real CME 1m historical CSV data
-    let csv_path = if std::path::Path::new("data/NQ_1m_Oct21_Mar22.csv").exists() {
-        "data/NQ_1m_Oct21_Mar22.csv"
-    } else {
-        "NQ_1m_Oct21_Mar22.csv"
+    let config = match AppConfig::parse(std::env::args().skip(1)) {
+        Ok(c) => c,
+        Err(msg) => {
+            let is_help = msg == config::USAGE;
+            eprintln!("{msg}");
+            std::process::exit(if is_help { 0 } else { 2 });
+        }
     };
 
-    let loader = MarketDataLoader::load_from_csv(csv_path)
-        .expect("Failed to load historical CME Globex NQ 1m CSV");
+    let loader = match MarketDataLoader::load(&config.data, config.data_tz) {
+        Ok(l) if !l.candles_1m.is_empty() => l,
+        Ok(_) => {
+            eprintln!("No bars found in {:?}", config.data);
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
 
-    // Pre-aggregate full dataset MTF context
-    let weekly_candles_all = MarketDataLoader::aggregate_weekly(&loader.candles_1m);
-    let daily_candles_all = MarketDataLoader::aggregate_daily(&loader.candles_1m);
+    match config.command {
+        Command::Scan => run_scan(&config, loader.candles_1m),
+        Command::Serve => tokio::runtime::Runtime::new()
+            .expect("tokio runtime")
+            .block_on(serve(config, loader.candles_1m)),
+    }
+}
 
-    info!("Ingested {} 1m bars. Aggregated {} weekly, {} daily bars across full dataset.",
-        loader.candles_1m.len(), weekly_candles_all.len(), daily_candles_all.len()
+/// `ict_bot scan`: the model over every session, one line per session plus a summary.
+fn run_scan(config: &AppConfig, all_1m: Vec<Candle>) {
+    let weekly = MarketDataLoader::aggregate_weekly(&all_1m);
+    let daily = MarketDataLoader::aggregate_daily(&all_1m);
+    let results = scan_all(&all_1m, &weekly, &daily);
+
+    let ny = |t: i64| {
+        chrono_tz::America::New_York
+            .timestamp_opt(t, 0)
+            .single()
+            .map(|d| d.format("%H:%M").to_string())
+            .unwrap_or_default()
+    };
+    let opt = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_else(|| "-".into());
+
+    println!(
+        "{:<10} {:<4} {:>10} {:>10} {:>10}  {:<11} {:<5} {:>5} {:>10} {:>10} {:>10} {:<6} {:>5} {:>8}",
+        "date", "bias", "draw", "buy_pool", "sell_pool", "sweep", "side", "time", "entry", "stop", "target", "result", "exit", "points"
+    );
+    let mut rows = vec![
+        "date,weekly_bias,daily_draw,buyside_pool,sellside_pool,sweep_time,sweep_level,sweep_side,trade_time,direction,entry,stop,target,outcome,exit_time,exit_price,points".to_string(),
+    ];
+    let (mut wins, mut losses, mut flats, mut total) = (0, 0, 0, 0.0);
+    for r in &results {
+        let bias = match r.weekly_bias {
+            DirectionalBias::Bullish => "BULL",
+            DirectionalBias::Bearish => "BEAR",
+            DirectionalBias::Neutral => "NEUT",
+        };
+        let sweep = r
+            .sweep
+            .map(|(t, lvl, buy)| (format!("{} {}", ny(t), if buy { "BSL" } else { "SSL" }), lvl, t))
+            .map(|(s, lvl, _)| format!("{s} {lvl:.0}"))
+            .unwrap_or_else(|| "-".into());
+        let (side, time, entry, stop, target, outcome, exit, pts) = match &r.trade {
+            Some(t) => {
+                match t.outcome {
+                    TradeOutcome::Target => wins += 1,
+                    TradeOutcome::Stop => losses += 1,
+                    TradeOutcome::Flat => flats += 1,
+                }
+                total += t.points;
+                (
+                    if t.is_short { "SHORT" } else { "LONG" },
+                    ny(t.time),
+                    format!("{:.2}", t.entry),
+                    format!("{:.2}", t.stop),
+                    format!("{:.2}", t.target),
+                    format!("{:?}", t.outcome).to_uppercase(),
+                    ny(t.exit_time),
+                    format!("{:+.2}", t.points),
+                )
+            }
+            None => ("-", "-".into(), "-".into(), "-".into(), "-".into(), "-".into(), "-".into(), "-".into()),
+        };
+        println!(
+            "{:<10} {:<4} {:>10} {:>10} {:>10}  {:<16} {:<5} {:>5} {:>10} {:>10} {:>10} {:<6} {:>5} {:>8}",
+            r.date, bias, opt(r.daily_draw), opt(r.buyside_pool), opt(r.sellside_pool), sweep, side, time, entry, stop, target, outcome, exit, pts
+        );
+        let t = r.trade.as_ref();
+        rows.push(format!(
+            "{},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            r.date,
+            r.weekly_bias,
+            opt(r.daily_draw),
+            opt(r.buyside_pool),
+            opt(r.sellside_pool),
+            r.sweep.map(|s| ny(s.0)).unwrap_or_default(),
+            r.sweep.map(|s| format!("{:.2}", s.1)).unwrap_or_default(),
+            r.sweep.map(|s| if s.2 { "buyside" } else { "sellside" }).unwrap_or_default(),
+            t.map(|t| ny(t.time)).unwrap_or_default(),
+            t.map(|t| if t.is_short { "short" } else { "long" }).unwrap_or_default(),
+            t.map(|t| format!("{:.2}", t.entry)).unwrap_or_default(),
+            t.map(|t| format!("{:.2}", t.stop)).unwrap_or_default(),
+            t.map(|t| format!("{:.2}", t.target)).unwrap_or_default(),
+            t.map(|t| format!("{:?}", t.outcome).to_lowercase()).unwrap_or_default(),
+            t.map(|t| ny(t.exit_time)).unwrap_or_default(),
+            t.map(|t| format!("{:.2}", t.exit_price)).unwrap_or_default(),
+            t.map(|t| format!("{:.2}", t.points)).unwrap_or_default(),
+        ));
+    }
+    let trades = wins + losses + flats;
+    println!(
+        "\n{} sessions, {} trades: {} target, {} stop, {} flat at 16:00 | net {:+.2} points{}",
+        results.len(),
+        trades,
+        wins,
+        losses,
+        flats,
+        total,
+        if trades > 0 { format!(" | avg {:+.2}", total / trades as f64) } else { String::new() }
+    );
+    if let Some(out) = &config.out {
+        match std::fs::write(out, rows.join("\n") + "\n") {
+            Ok(()) => println!("Wrote {}", out.display()),
+            Err(e) => eprintln!("Could not write {}: {e}", out.display()),
+        }
+    }
+}
+
+async fn serve(config: AppConfig, all_1m_candles: Vec<Candle>) {
+    info!("Initializing replay and ICT engine for {} ({:?})", config.symbol, config.data);
+
+    let weekly_candles_all = MarketDataLoader::aggregate_weekly(&all_1m_candles);
+    let daily_candles_all = MarketDataLoader::aggregate_daily(&all_1m_candles);
+    info!(
+        "Ingested {} 1m bars. Aggregated {} weekly, {} daily bars.",
+        all_1m_candles.len(),
+        weekly_candles_all.len(),
+        daily_candles_all.len()
     );
 
-    // Default cutoff: Friday, Jan 21, 2022 at 09:29:00 EST (14:29 UTC) = 1642775340
-    let cutoff_time = 1642775340;
+    // Every session in the data is scanned once up front. Marks are revealed by the chart only
+    // as replay time passes them, so this does not leak the future into the replay.
+    let sessions = scan_all(&all_1m_candles, &weekly_candles_all, &daily_candles_all);
+    let marks = collect_marks(&sessions);
+    info!(
+        "Scanned {} sessions, {} with a trade.",
+        sessions.len(),
+        sessions.iter().filter(|s| s.trade.is_some()).count()
+    );
 
-    // 2. Initialize Replay Engine with all candles and dynamic MTF context
     let (replay_engine, _) = ReplayEngine::new(
-        loader.candles_1m.clone(),
+        all_1m_candles.clone(),
         weekly_candles_all.clone(),
         daily_candles_all.clone(),
-        cutoff_time,
+        &config.start,
     );
 
-    // 3. Pre-run Episode 2 strategy on the Friday Jan 21 session to compute baseline marks
-    let friday_start = 1642723200;
-    let friday_end = 1642802400;
-    let friday_1m: Vec<Candle> = loader
-        .candles_1m
-        .iter()
-        .filter(|c| c.time >= friday_start && c.time <= friday_end)
-        .cloned()
-        .collect();
-
-    let full_friday_2m = MarketDataLoader::aggregate_interval(&friday_1m, 120);
-    let full_friday_15m = MarketDataLoader::aggregate_interval(&friday_1m, 900);
-    let full_friday_1h = MarketDataLoader::aggregate_interval(&friday_1m, 3600);
-
-    let weekly_up_to_friday: Vec<Candle> = strategy::bias::completed_weeks(&weekly_candles_all, cutoff_time);
-    let daily_up_to_friday: Vec<Candle> =
-        MarketDataLoader::session_candles_as_of(&daily_candles_all, &loader.candles_1m, cutoff_time);
-
-    let pipeline_result = run_ict_pipeline(
-        &weekly_up_to_friday,
-        &daily_up_to_friday,
-        &full_friday_1h,
-        &full_friday_15m,
-        &full_friday_2m,
-        1.5,
-    );
-
+    let port = config.port;
     let shared_state = Arc::new(RwLock::new(AppState {
-        all_1m_candles: loader.candles_1m,
+        all_1m_candles,
         weekly_candles_all,
         daily_candles_all,
-        marks: pipeline_result.chart_marks,
+        marks,
+        sessions,
         replay_engine: replay_engine.clone(),
-        cutoff_time,
+        config,
     }));
 
     // 4. Background Replay Loop
@@ -216,13 +324,14 @@ async fn main() {
         .route("/api/ict/levels", get(ict_levels_handler))
         .route("/api/ict/indicators", get(ict_indicators_handler))
         .route("/api/ict/journal", get(ict_journal_handler))
+        .route("/api/sessions", get(sessions_handler))
         .route("/ws/replay", get(ws_replay_handler))
         .nest_service("/charting_library", ServeDir::new("charting_library"))
         .layer(CorsLayer::permissive())
         .with_state(shared_state);
 
-    let addr = "0.0.0.0:3000";
-    info!("Replay Dashboard and UDF API ready at http://localhost:3000");
+    let addr = format!("0.0.0.0:{port}");
+    info!("Replay Dashboard and UDF API ready at http://localhost:{port}");
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
 }
@@ -252,19 +361,25 @@ async fn udf_config_handler() -> Json<UdfConfig> {
     })
 }
 
-async fn udf_symbols_handler(Query(params): Query<std::collections::HashMap<String, String>>) -> Json<UdfSymbol> {
-    let symbol = params.get("symbol").cloned().unwrap_or_else(|| "NQ".to_string());
+async fn udf_symbols_handler(
+    State(state): State<Arc<RwLock<AppState>>>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Json<UdfSymbol> {
+    let s = state.read().await;
+    let cfg = &s.config;
+    let symbol = params.get("symbol").cloned().unwrap_or_else(|| cfg.symbol.clone());
+    let (pricescale, minmov) = cfg.price_scale();
     Json(UdfSymbol {
         name: symbol.clone(),
         ticker: symbol.clone(),
-        description: "E-MINI NASDAQ-100 (MAR 2022) CME Globex".to_string(),
+        description: cfg.description.clone(),
         r#type: "futures".to_string(),
         session: "24x7".to_string(),
-        exchange: "CME_MINI".to_string(),
-        listed_exchange: "CME".to_string(),
+        exchange: String::new(),
+        listed_exchange: String::new(),
         timezone: "America/New_York".to_string(),
-        minmov: 25,
-        pricescale: 100,
+        minmov,
+        pricescale,
         minmove2: 0,
         fractional: false,
         format: "price".to_string(),
@@ -282,6 +397,36 @@ async fn udf_symbols_handler(Query(params): Query<std::collections::HashMap<Stri
         ],
         has_no_volume: false,
     })
+}
+
+#[derive(Serialize)]
+pub struct SessionSummary {
+    pub date: String,
+    pub symbol: String,
+    pub weekly_bias: String,
+    pub direction: Option<String>,
+    pub outcome: Option<String>,
+    pub points: Option<f64>,
+}
+
+/// Sessions available for replay, newest first, with the trade the model found (if any). The
+/// frontend uses this to build its start-point list.
+async fn sessions_handler(State(state): State<Arc<RwLock<AppState>>>) -> Json<Vec<SessionSummary>> {
+    let s = state.read().await;
+    Json(
+        s.sessions
+            .iter()
+            .rev()
+            .map(|r| SessionSummary {
+                date: r.date.to_string(),
+                symbol: s.config.symbol.clone(),
+                weekly_bias: format!("{:?}", r.weekly_bias),
+                direction: r.trade.as_ref().map(|t| if t.is_short { "short".into() } else { "long".into() }),
+                outcome: r.trade.as_ref().map(|t| format!("{:?}", t.outcome).to_lowercase()),
+                points: r.trade.as_ref().map(|t| t.points),
+            })
+            .collect(),
+    )
 }
 
 async fn udf_history_handler(
@@ -466,7 +611,9 @@ async fn replay_control_handler(
             eng.step_forward();
         }
         ReplayCommand::Reset => eng.reset(),
-        ReplayCommand::SetStartPoint(point) => eng.set_start_point(&point),
+        ReplayCommand::SetStartPoint(point) => {
+            eng.set_start_point(&point);
+        }
     }
 
     Json(eng.get_status())

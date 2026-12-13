@@ -1,6 +1,7 @@
 pub mod bias;
 pub mod execution;
 pub mod liquidity;
+pub mod scan;
 pub mod sessions;
 
 #[cfg(test)]
@@ -31,6 +32,8 @@ pub struct PipelineResult {
     pub weekly_bias_reason: String,
     pub daily_dol: Option<DrawOnLiquidity>,
     pub hourly_frame: Option<HourlySessionFrame>,
+    pub buyside_pool: Option<f64>,
+    pub sellside_pool: Option<f64>,
     pub sweep_event: Option<LiquiditySweepEvent>,
     pub execution_signal: Option<ExecutionSignal>,
     pub chart_marks: Vec<TradeMark>,
@@ -145,6 +148,8 @@ pub fn run_ict_pipeline(
         weekly_bias_reason,
         daily_dol,
         hourly_frame,
+        buyside_pool: buyside_pools.first().map(|p| p.price),
+        sellside_pool: sellside_pools.first().map(|p| p.price),
         sweep_event,
         execution_signal,
         chart_marks,
@@ -167,7 +172,7 @@ pub fn compute_dynamic_ict_levels(
     let time_str = New_York
         .timestamp_opt(current_time, 0)
         .single()
-        .map(|d| d.format("%Y-%m-%d %H:%M:%S EST").to_string())
+        .map(|d| d.format("%Y-%m-%d %H:%M:%S %Z").to_string())
         .unwrap_or_else(|| current_time.to_string());
 
     // Strictly filter candles up to current_time to eliminate lookahead bias

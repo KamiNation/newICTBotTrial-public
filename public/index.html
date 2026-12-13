@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ICT 2022 Mentorship Episode 2 - Real-Time Replay & Bot Engine</title>
+    <title>ICT Episode 2 Model - Real-Time Replay & Bot Engine</title>
     <script type="text/javascript" src="/charting_library/charting_library.js"></script>
     <style>
         * { box-sizing: border-box; }
@@ -279,9 +279,9 @@
 <body>
     <div id="topbar">
         <div class="header-title-box">
-            <span class="title">ICT 2022 Mentorship</span>
-            <span class="badge" style="color: #90caf9;">Episode 2 Replay</span>
-            <span class="badge">E-Mini NASDAQ 100 (NQH22)</span>
+            <span class="title">ICT Mentorship Model</span>
+            <span class="badge" style="color: #90caf9;">Episode 2 Setup</span>
+            <span class="badge" id="symbol-badge">Loading symbol...</span>
             <span class="badge badge-live" id="stream-indicator">Connecting...</span>
         </div>
 
@@ -289,18 +289,18 @@
         <div id="tf-selector" style="display: flex; align-items: center; gap: 5px;">
             <span style="font-size: 11px; color: #787b86; font-weight: 600;">TF:</span>
             <button class="btn-tf" data-tf="1W" onclick="switchTimeframe('1W')" title="Weekly: Macro Bias & Cycle">1W</button>
-            <button class="btn-tf" data-tf="1D" onclick="switchTimeframe('1D')" title="Daily: Frame 0063 Draw on Liquidity">1D</button>
-            <button class="btn-tf" data-tf="60" onclick="switchTimeframe('60')" title="1-Hour: Frame 0064 Monday/Friday Sessions">1h</button>
-            <button class="btn-tf" data-tf="15" onclick="switchTimeframe('15')" title="15-Minute: Frame 0111 Liquidity Pools">15m</button>
-            <button class="btn-tf active-tf" data-tf="2" onclick="switchTimeframe('2')" title="2-Minute: Execution Setup (Frames 0180, 0024, 0091, 0126)">2m</button>
+            <button class="btn-tf" data-tf="1D" onclick="switchTimeframe('1D')" title="Daily: Draw on Liquidity">1D</button>
+            <button class="btn-tf" data-tf="60" onclick="switchTimeframe('60')" title="1-Hour: Weekly Range & Overnight Session">1h</button>
+            <button class="btn-tf" data-tf="15" onclick="switchTimeframe('15')" title="15-Minute: Liquidity Pools">15m</button>
+            <button class="btn-tf active-tf" data-tf="2" onclick="switchTimeframe('2')" title="2-Minute: Execution Setup">2m</button>
             <button class="btn-tf" data-tf="1" onclick="switchTimeframe('1')" title="1-Minute: Micro Scalping">1m</button>
         </div>
 
         <div id="replay-controls">
             <label style="font-size: 11px; color: #787b86;">Start Point:</label>
             <select class="speed-select" id="start-point-select" onchange="changeStartPoint(this.value)">
-                <option value="episode2" selected>Episode 2 Morning (Jan 21, 2022 09:30 EST)</option>
-                <option value="point_x">Point X - Oct 2021 (Macro Cycle)</option>
+                <option value="latest" selected>Latest session</option>
+                <option value="first">First bar in data</option>
             </select>
 
             <button class="btn btn-play" id="btn-play-pause" onclick="togglePlayPause()">
@@ -455,6 +455,12 @@
 
             const select = document.getElementById('start-point-select');
             if (select && select.value !== status.start_point) {
+                if (![...select.options].some(o => o.value === status.start_point)) {
+                    const opt = document.createElement('option');
+                    opt.value = status.start_point;
+                    opt.textContent = status.start_point;
+                    select.appendChild(opt);
+                }
                 select.value = status.start_point;
             }
         }
@@ -503,7 +509,7 @@
                 body: JSON.stringify({ action: 'SetStartPoint', payload: point })
             }).then(() => {
                 if (window.tvWidget) {
-                    const targetResolution = (point === 'point_x') ? '1W' : '2';
+                    const targetResolution = (point === 'first') ? '1W' : '2';
                     switchTimeframe(targetResolution);
                     window.tvWidget.activeChart().resetData();
                 }
@@ -740,7 +746,40 @@
         }
 
         // Initialize TradingView Widget
-        window.addEventListener('DOMContentLoaded', () => {
+        // Replay start points come from the data: every scanned session, newest first, labelled
+        // with the trade the model found that day (if any).
+        async function loadSessions() {
+            try {
+                const sessions = await fetch('/api/sessions').then(r => r.json());
+                const select = document.getElementById('start-point-select');
+                const current = select.value;
+                for (const s of sessions) {
+                    const opt = document.createElement('option');
+                    opt.value = s.date;
+                    const trade = s.direction
+                        ? ` - ${s.direction} ${s.outcome} ${s.points >= 0 ? '+' : ''}${s.points.toFixed(1)}`
+                        : '';
+                    opt.textContent = `${s.date}${trade}`;
+                    select.appendChild(opt);
+                }
+                select.value = current;
+            } catch (e) {
+                console.error('Failed to load sessions', e);
+            }
+        }
+
+        async function loadSymbol() {
+            try {
+                const sym = await fetch('/symbols').then(r => r.json());
+                window.APP_SYMBOL = sym.name;
+                document.getElementById('symbol-badge').innerText = `${sym.description} (${sym.name})`;
+            } catch (e) {
+                console.error('Failed to load symbol', e);
+            }
+        }
+
+        window.addEventListener('DOMContentLoaded', async () => {
+            await Promise.all([loadSymbol(), loadSessions()]);
             connectWebSocket();
 
             const customDatafeed = {
@@ -817,7 +856,7 @@
             window.tvWidget = new TradingView.widget({
                 fullscreen: false,
                 autosize: true,
-                symbol: 'NQ',
+                symbol: window.APP_SYMBOL || 'NQ',
                 interval: '2',
                 container: 'tv_chart_container',
                 datafeed: customDatafeed,

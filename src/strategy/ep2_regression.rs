@@ -9,6 +9,9 @@
 //!     formed at 10:32 (14,655.5-14,677.0), just below the 50% level 14,695.35
 //!   - episode's stated fills: short ~14,798, cover ~14,675 (Thinkorswim feed, so not identical)
 //!
+//! These tests are the ground truth the model is checked against; the model itself has no
+//! knowledge of this date (see `generic_scan_finds_the_episode_trade`).
+//!
 //! Needs the NQ CSV (data/ or repo root) and fails loudly if it is missing.
 
 use std::sync::OnceLock;
@@ -195,29 +198,40 @@ fn bullish_path_mirrors_the_bearish_path() {
     near(sig_m.take_profit, C - sig_b.take_profit, 1e-6, "mirrored target");
 }
 
-/// `main.rs` seeds the chart marks by running the batch pipeline over the whole Friday session.
-/// It must agree with the as-of replay path on the same trade.
+/// The generic session scanner (what `main.rs` uses for chart marks and `ict_bot scan`) knows
+/// nothing about this date. Run over the whole dataset, it must still find ICT's Episode 2 short
+/// on 21 Jan 2022 and agree with the as-of replay path on it.
 #[test]
-fn batch_pipeline_agrees_with_replay() {
+fn generic_scan_finds_the_episode_trade() {
     let f = fixture();
-    let (start, end, cutoff) = (1642723200_i64, 1642802400_i64, 1642775340_i64); // as in main.rs
-    let fri: Vec<Candle> = f.all.iter().filter(|c| c.time >= start && c.time <= end).cloned().collect();
-    let w: Vec<Candle> = super::bias::completed_weeks(&f.weekly, cutoff);
-    let d: Vec<Candle> = f.daily.iter().filter(|c| c.time <= cutoff).cloned().collect();
-    let r = super::run_ict_pipeline(
-        &w, &d,
-        &MarketDataLoader::aggregate_interval(&fri, 3600),
-        &MarketDataLoader::aggregate_interval(&fri, 900),
-        &MarketDataLoader::aggregate_interval(&fri, 120),
-        1.5,
-    );
-    eprintln!("batch sweep: {:?}", r.sweep_event.as_ref().map(|s| (s.sweep_time, s.swept_level, s.is_buy_side)));
-    eprintln!("batch signal: {:?}", r.execution_signal.as_ref().map(|s| (s.time, s.entry_price, s.stop_loss, s.take_profit)));
-    let sig = r.execution_signal.expect("batch pipeline should find the Episode 2 short");
-    assert!(sig.is_short);
-    assert_eq!(sig.time, ny(11, 34));
-    near(sig.entry_price, 14811.5, 0.05, "batch entry");
-    near(sig.take_profit, 14677.0, 0.05, "batch target");
+    let all = super::scan::scan_all(&f.all, &f.weekly, &f.daily);
+    let r = all
+        .iter()
+        .find(|r| r.date == chrono::NaiveDate::from_ymd_opt(2022, 1, 21).unwrap())
+        .expect("21 Jan 2022 is a scanned session");
+    assert_eq!(r.weekly_bias, DirectionalBias::Bearish);
+    near(r.buyside_pool.unwrap(), 14816.5, 0.05, "scan buy-side pool");
+    near(r.sellside_pool.unwrap(), 14602.2, 0.05, "scan sell-side pool");
+    let t = r.trade.as_ref().expect("scan should find the Episode 2 short");
+    assert!(t.is_short);
+    assert_eq!(t.time, ny(11, 34));
+    near(t.entry, 14811.5, 0.05, "scan entry");
+    near(t.target, 14677.0, 0.05, "scan target");
+    // Walked forward on 1m bars: the target is hit before the stop, as in the episode.
+    assert_eq!(t.outcome, super::scan::TradeOutcome::Target);
+    assert!(t.exit_time < ny(12, 0), "target should be reached before noon");
+    near(t.points, 14811.5 - 14677.0, 0.05, "scan points");
+
+    // Same trade as the replay path sees it at 11:40.
+    let l = levels_at(11, 40);
+    near(l.signal_entry.unwrap(), t.entry, 0.05, "replay vs scan entry");
+    near(l.signal_tp.unwrap(), t.target, 0.05, "replay vs scan target");
+
+    // Chart mark ids stay unique across sessions.
+    let marks = super::scan::collect_marks(&all);
+    let mut ids: Vec<usize> = marks.iter().map(|m| m.id).collect();
+    ids.dedup();
+    assert_eq!(ids.len(), marks.len());
 }
 
 // ---------------------------------------------------------------------------------------------

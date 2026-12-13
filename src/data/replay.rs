@@ -1,4 +1,4 @@
-use chrono::TimeZone;
+use chrono::{NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
@@ -44,7 +44,7 @@ pub enum ReplayCommand {
     SetSpeed(f64),
     Step,
     Reset,
-    SetStartPoint(String), // "episode2" or "point_x"
+    SetStartPoint(String), // "latest", "first", "YYYY-MM-DD" or "YYYY-MM-DD HH:MM" (New York)
 }
 
 pub struct ReplayEngine {
@@ -61,59 +61,49 @@ pub struct ReplayEngine {
 }
 
 impl ReplayEngine {
+    /// Creates the engine positioned at `start_point` (see [`resolve_start_point`]). An
+    /// unrecognised start point falls back to the latest session.
     pub fn new(
         all_1m_candles: Vec<Candle>,
         weekly_candles_all: Vec<Candle>,
         daily_candles_all: Vec<Candle>,
-        initial_start_time_unix: i64,
+        start_point: &str,
     ) -> (Arc<RwLock<Self>>, broadcast::Receiver<BarUpdate>) {
         let (update_tx, update_rx) = broadcast::channel(10000);
 
-        let live_start_index = all_1m_candles
-            .iter()
-            .position(|c| c.time >= initial_start_time_unix)
-            .unwrap_or(0);
-
-        let engine = Self {
+        let mut engine = Self {
             all_1m_candles,
             weekly_candles_all,
             daily_candles_all,
-            live_start_index,
-            current_index: live_start_index,
+            live_start_index: 0,
+            current_index: 0,
             is_playing: false,
             speed: 5.0,
-            start_point: "episode2".to_string(),
+            start_point: String::new(),
             update_tx,
             current_2m_bar: None,
         };
+        if !engine.set_start_point(start_point) {
+            engine.set_start_point("latest");
+        }
 
         (Arc::new(RwLock::new(engine)), update_rx)
     }
 
-    pub fn set_start_point(&mut self, point: &str) {
+    /// Moves the replay to `point`. Returns false (and leaves the position unchanged) if the
+    /// point cannot be resolved against the loaded data.
+    pub fn set_start_point(&mut self, point: &str) -> bool {
+        let Some(target_time) = resolve_start_point(point, &self.all_1m_candles) else {
+            info!("Ignoring unknown replay start point '{}'", point);
+            return false;
+        };
         self.start_point = point.to_string();
         self.is_playing = false;
         self.current_2m_bar = None;
-
-        let target_time = match point {
-            "point_x" => {
-                // October 1, 2021 (the start of the dataset marked X)
-                self.all_1m_candles.first().map(|c| c.time).unwrap_or(1633046400)
-            }
-            _ => {
-                // Episode 2 morning: Friday, Jan 21, 2022 at 09:29:00 EST (14:29 UTC)
-                1642775340
-            }
-        };
-
-        self.live_start_index = self
-            .all_1m_candles
-            .iter()
-            .position(|c| c.time >= target_time)
-            .unwrap_or(0);
-
+        self.live_start_index = self.all_1m_candles.partition_point(|c| c.time < target_time);
         self.current_index = self.live_start_index;
-        info!("Switched replay start point to '{}' at timestamp {}", point, target_time);
+        info!("Replay start point '{}' -> timestamp {}", point, target_time);
+        true
     }
 
     /// Advances replay by one step. Updates forming 2m and 15m bars and broadcasts updates.
@@ -210,7 +200,7 @@ impl ReplayEngine {
         let ny_time_str = chrono_tz::America::New_York
             .timestamp_opt(current_bar.time, 0)
             .single()
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S EST").to_string())
+            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S %Z").to_string())
             .unwrap_or_else(|| "Unknown".to_string());
 
         // Dynamically evaluate Weekly Bias and Daily DOL up to current_time (Zero hardcoding)
@@ -256,5 +246,88 @@ impl ReplayEngine {
         self.is_playing = false;
         self.current_2m_bar = None;
         info!("Replay reset to start index {}", self.live_start_index);
+    }
+}
+
+/// New York clock time a date-only start point opens at: before the 08:30 morning window, so
+/// the overnight range and the opening sweep play out in replay.
+const DATE_START_HOUR: u32 = 8;
+
+/// Resolves a replay start point against the loaded bars:
+/// - `latest`: 08:00 New York on the last session in the data (the most recent market day);
+/// - `first`: the first bar;
+/// - `YYYY-MM-DD`: 08:00 New York that day;
+/// - `YYYY-MM-DD HH:MM` (or `T` separator): that New York time.
+pub fn resolve_start_point(point: &str, candles: &[Candle]) -> Option<i64> {
+    let (first, last) = (candles.first()?, candles.last()?);
+    let p = point.trim();
+    match p {
+        "first" => return Some(first.time),
+        "latest" | "" => {
+            let ny = chrono_tz::America::New_York.timestamp_opt(last.time, 0).single()?;
+            let mut date = ny.date_naive();
+            // A last bar before 08:00 belongs to a session whose morning is not in the data yet.
+            if ny.hour() < DATE_START_HOUR {
+                date = date.pred_opt()?;
+            }
+            return crate::data::MarketDataLoader::ny_clock(date, DATE_START_HOUR, 0);
+        }
+        _ => {}
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(p, "%Y-%m-%d") {
+        return crate::data::MarketDataLoader::ny_clock(d, DATE_START_HOUR, 0);
+    }
+    for fmt in ["%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(p, fmt) {
+            return chrono_tz::America::New_York
+                .from_local_datetime(&ndt)
+                .earliest()
+                .map(|d| d.timestamp());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono_tz::America::New_York as NY;
+
+    fn bars(times: &[i64]) -> Vec<Candle> {
+        times.iter().map(|&t| Candle { time: t, open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 0.0 }).collect()
+    }
+
+    #[test]
+    fn start_points_resolve_against_the_data() {
+        let first = NY.with_ymd_and_hms(2024, 2, 28, 18, 0, 0).unwrap().timestamp();
+        let last = NY.with_ymd_and_hms(2024, 3, 1, 15, 59, 0).unwrap().timestamp();
+        let c = bars(&[first, last]);
+        assert_eq!(resolve_start_point("first", &c), Some(first));
+        assert_eq!(
+            resolve_start_point("latest", &c),
+            Some(NY.with_ymd_and_hms(2024, 3, 1, 8, 0, 0).unwrap().timestamp())
+        );
+        assert_eq!(
+            resolve_start_point("2024-02-29", &c),
+            Some(NY.with_ymd_and_hms(2024, 2, 29, 8, 0, 0).unwrap().timestamp())
+        );
+        assert_eq!(
+            resolve_start_point("2024-02-29 10:15", &c),
+            Some(NY.with_ymd_and_hms(2024, 2, 29, 10, 15, 0).unwrap().timestamp())
+        );
+        assert_eq!(resolve_start_point("episode2", &c), None);
+        assert_eq!(resolve_start_point("latest", &[]), None);
+    }
+
+    #[test]
+    fn latest_skips_a_session_whose_morning_has_not_happened() {
+        // Last bar is 07:00 on Monday, before that morning's 08:00 start, so `latest` steps back
+        // one calendar day instead of pointing past the end of the data.
+        let last = NY.with_ymd_and_hms(2024, 3, 4, 7, 0, 0).unwrap().timestamp();
+        let c = bars(&[last]);
+        assert_eq!(
+            resolve_start_point("latest", &c),
+            Some(NY.with_ymd_and_hms(2024, 3, 3, 8, 0, 0).unwrap().timestamp())
+        );
     }
 }

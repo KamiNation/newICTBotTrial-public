@@ -1,4 +1,5 @@
-use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Timelike, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use chrono_tz::America::New_York;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -8,77 +9,191 @@ use tracing::info;
 
 use crate::types::Candle;
 
-/// Ingests 1-minute CME Globex NQ historical data from the CSV file.
-/// Parses timestamps, validates prices, and aggregates into multi-timeframe candles.
+/// Ingests 1-minute OHLCV bars from a CSV file and aggregates them into higher timeframes.
+///
+/// The loader is not tied to any instrument, contract or date range. It accepts the common
+/// export layouts (MetaTrader, TradingView, NinjaTrader, generic broker exports):
+/// - separators: comma, tab or semicolon;
+/// - an optional header row; when present, columns are found by name (`time`/`date`/`datetime`/
+///   `timestamp`, `open`, `high`, `low`, `close`, `volume`), including split `date` + `time` columns;
+///   without a header the layout is `datetime, open, high, low, close[, volume]`;
+/// - timestamps as Unix seconds or milliseconds, RFC 3339 / ISO 8601 with an offset
+///   (`2024-03-01T09:30:00-05:00`, `...Z`), or naive date-times in several formats.
+///   Naive date-times are read in the `naive_tz` time zone (see [`MarketDataLoader::load`]).
 pub struct MarketDataLoader {
     pub candles_1m: Vec<Candle>,
 }
 
-impl MarketDataLoader {
-    /// Loads candles from the given CSV path (defaults to data/NQ_1m_Oct21_Mar22.csv).
-    pub fn load_from_csv<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        let file = File::open(&path).map_err(|e| format!("Failed to open CSV at {:?}: {}", path.as_ref(), e))?;
-        let reader = BufReader::new(file);
+/// Column positions for one CSV layout.
+#[derive(Debug, Clone, Copy)]
+struct Columns {
+    time: usize,
+    /// Separate time-of-day column when date and time are split (e.g. `Date,Time,Open,...`).
+    time_of_day: Option<usize>,
+    open: usize,
+    high: usize,
+    low: usize,
+    close: usize,
+    volume: Option<usize>,
+}
 
-        let mut candles_1m = Vec::new();
-        let mut lines = reader.lines();
+const NAIVE_FORMATS: &[&str] = &[
+    "%Y.%m.%d %H:%M:%S",
+    "%Y.%m.%d %H:%M",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y/%m/%d %H:%M",
+    "%m/%d/%Y %H:%M:%S",
+    "%m/%d/%Y %H:%M",
+    "%Y%m%d %H%M%S",
+    "%Y%m%d %H:%M:%S",
+];
 
-        // Read header
-        if let Some(header) = lines.next() {
-            let _h = header.map_err(|e| format!("Failed to read header: {}", e))?;
+fn split_line(line: &str) -> Vec<&str> {
+    let sep = if line.contains('\t') {
+        '\t'
+    } else if line.contains(';') {
+        ';'
+    } else {
+        ','
+    };
+    line.split(sep).map(|p| p.trim().trim_matches('"')).collect()
+}
+
+/// Parses one timestamp into Unix seconds. Naive values are interpreted in `naive_tz`.
+pub fn parse_timestamp(raw: &str, naive_tz: Tz) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) && s.len() >= 9 {
+        let n: i64 = s.parse().ok()?;
+        // 13-digit values are milliseconds.
+        return Some(if n > 100_000_000_000 { n / 1000 } else { n });
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp());
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S%:z", "%Y-%m-%d %H:%M:%S%z", "%Y-%m-%dT%H:%M:%S%z"] {
+        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
+            return Some(dt.timestamp());
         }
+    }
+    let naive = s.strip_suffix(" UTC").unwrap_or(s);
+    let ndt = NAIVE_FORMATS
+        .iter()
+        .find_map(|fmt| NaiveDateTime::parse_from_str(naive, fmt).ok())?;
+    // An ambiguous local time (DST fall-back hour) resolves to the earlier instant.
+    naive_tz.from_local_datetime(&ndt).earliest().map(|dt| dt.timestamp())
+}
 
-        for (line_idx, line_res) in lines.enumerate() {
-            let line = line_res.map_err(|e| format!("Error at line {}: {}", line_idx + 2, e))?;
+fn detect_columns(header: &[&str]) -> Option<Columns> {
+    let find = |names: &[&str]| {
+        header.iter().position(|h| {
+            let h = h.to_ascii_lowercase();
+            let h = h.trim_start_matches('<').trim_end_matches('>');
+            names.iter().any(|n| h == *n)
+        })
+    };
+    let open = find(&["open", "o"])?;
+    let high = find(&["high", "h"])?;
+    let low = find(&["low", "l"])?;
+    let close = find(&["close", "c", "last"])?;
+    let volume = find(&["volume", "vol", "v", "tickvolume", "tick_volume"]);
+    let datetime = find(&["datetime", "date_time", "timestamp", "ts", "gmt time", "local time"]);
+    let date = find(&["date", "day"]);
+    let tod = find(&["time"]);
+    let (time, time_of_day) = match (datetime, date, tod) {
+        (Some(dt), _, _) => (dt, None),
+        (None, Some(d), Some(t)) => (d, Some(t)),
+        (None, Some(d), None) => (d, None),
+        (None, None, Some(t)) => (t, None),
+        (None, None, None) => return None,
+    };
+    Some(Columns { time, time_of_day, open, high, low, close, volume })
+}
+
+impl MarketDataLoader {
+    /// Loads a CSV whose naive timestamps are UTC (the bundled `data/` file is UTC).
+    pub fn load_from_csv<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        Self::load(path, chrono_tz::UTC)
+    }
+
+    /// Loads 1-minute bars from `path`. Timestamps without an explicit offset are read in
+    /// `naive_tz` (e.g. `America/New_York` for exchange-local exports, `UTC` otherwise).
+    /// Bars are sorted and duplicate timestamps keep the last occurrence.
+    pub fn load<P: AsRef<Path>>(path: P, naive_tz: Tz) -> Result<Self, String> {
+        let file = File::open(&path).map_err(|e| format!("Failed to open CSV at {:?}: {}", path.as_ref(), e))?;
+        let candles_1m = Self::parse_reader(BufReader::new(file), naive_tz)?;
+        info!("Loaded {} 1-minute candles from {:?}", candles_1m.len(), path.as_ref());
+        Ok(Self { candles_1m })
+    }
+
+    /// Parses CSV text (see the type docs for the accepted layouts).
+    pub fn parse_reader<R: BufRead>(reader: R, naive_tz: Tz) -> Result<Vec<Candle>, String> {
+        let positional = Columns { time: 0, time_of_day: None, open: 1, high: 2, low: 3, close: 4, volume: Some(5) };
+        let mut cols: Option<Columns> = None;
+        let mut candles_1m = Vec::new();
+
+        for (idx, line_res) in reader.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = line_res.map_err(|e| format!("Error at line {}: {}", line_no, e))?;
+            let line = line.trim_start_matches('\u{feff}');
             if line.trim().is_empty() {
                 continue;
             }
+            let parts = split_line(line);
 
-            // Split by tab or comma
-            let parts: Vec<&str> = if line.contains('\t') {
-                line.split('\t').collect()
-            } else {
-                line.split(',').collect()
+            let c = match cols {
+                Some(c) => c,
+                None => {
+                    // First non-empty line: a header if its price columns are not numbers.
+                    let is_data = parts.len() >= 5 && parts[1].parse::<f64>().is_ok();
+                    if is_data {
+                        cols = Some(positional);
+                        positional
+                    } else {
+                        cols = Some(detect_columns(&parts).ok_or_else(|| {
+                            format!("Unrecognised CSV header {:?}: need time/date, open, high, low, close columns", parts)
+                        })?);
+                        continue;
+                    }
+                }
             };
 
-            if parts.len() < 5 {
+            let max_col = [c.time, c.open, c.high, c.low, c.close].into_iter().max().unwrap();
+            if parts.len() <= max_col {
                 continue;
             }
-
-            // Timestamp format: "2022.01.21 15:22:00" or ISO format
-            let dt_str = parts[0].trim();
-            let naive_dt = NaiveDateTime::parse_from_str(dt_str, "%Y.%m.%d %H:%M:%S")
-                .or_else(|_| NaiveDateTime::parse_from_str(dt_str, "%Y-%m-%d %H:%M:%S"))
-                .map_err(|e| format!("Failed to parse date '{}' at line {}: {}", dt_str, line_idx + 2, e))?;
-
-            let utc_dt: DateTime<Utc> = Utc.from_utc_datetime(&naive_dt);
-            let time = utc_dt.timestamp();
-
-            let open: f64 = parts[1].trim().parse().map_err(|e| format!("Invalid open: {}", e))?;
-            let high: f64 = parts[2].trim().parse().map_err(|e| format!("Invalid high: {}", e))?;
-            let low: f64 = parts[3].trim().parse().map_err(|e| format!("Invalid low: {}", e))?;
-            let close: f64 = parts[4].trim().parse().map_err(|e| format!("Invalid close: {}", e))?;
-            let volume: f64 = if parts.len() > 5 {
-                parts[5].trim().parse().unwrap_or(0.0)
-            } else {
-                0.0
+            let stamp = match c.time_of_day.and_then(|t| parts.get(t)) {
+                Some(tod) => format!("{} {}", parts[c.time], tod),
+                None => parts[c.time].to_string(),
             };
-
-            candles_1m.push(Candle {
-                time,
-                open,
-                high,
-                low,
-                close,
-                volume,
-            });
+            let time = parse_timestamp(&stamp, naive_tz)
+                .ok_or_else(|| format!("Failed to parse timestamp '{}' at line {}", stamp, line_no))?;
+            let num = |i: usize, what: &str| -> Result<f64, String> {
+                parts[i].parse::<f64>().map_err(|e| format!("Invalid {} '{}' at line {}: {}", what, parts[i], line_no, e))
+            };
+            let open = num(c.open, "open")?;
+            let high = num(c.high, "high")?;
+            let low = num(c.low, "low")?;
+            let close = num(c.close, "close")?;
+            let volume = c.volume.and_then(|v| parts.get(v)).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            if !(open.is_finite() && high.is_finite() && low.is_finite() && close.is_finite()) || high < low {
+                continue;
+            }
+            candles_1m.push(Candle { time, open, high, low, close, volume });
         }
 
-        // Sort chronologically ascending
+        // Chronological order; on duplicate timestamps keep the last row.
         candles_1m.sort_by_key(|c| c.time);
-        info!("Loaded {} 1-minute historical candles from {:?}", candles_1m.len(), path.as_ref());
-
-        Ok(Self { candles_1m })
+        candles_1m.reverse();
+        candles_1m.dedup_by_key(|c| c.time);
+        candles_1m.reverse();
+        Ok(candles_1m)
     }
 
     /// Aggregates 1m candles into higher timeframe bars based on fixed interval in seconds (e.g. 120s for 2m, 900s for 15m, 3600s for 1h).
@@ -231,23 +346,117 @@ impl MarketDataLoader {
         out
     }
 
-    /// Extracts candles for the Episode 2 session (Friday, January 21, 2022).
-    /// Pre-session context (up to cutoff_time) and live replay stream (from cutoff_time onwards).
-    pub fn get_session_split(
-        &self,
-        cutoff_time_unix: i64,
-    ) -> (Vec<Candle>, Vec<Candle>) {
-        let mut history = Vec::new();
-        let mut live = Vec::new();
-
-        for c in &self.candles_1m {
-            if c.time <= cutoff_time_unix {
-                history.push(c.clone());
-            } else {
-                live.push(c.clone());
+    /// Session dates (CME convention: the session that opens 18:00 NY the evening before) that
+    /// have bars inside the New York morning window `[from_min, to_min)` minutes after midnight.
+    /// Weekends and holidays without morning trade are skipped automatically.
+    pub fn trading_days(candles_1m: &[Candle], from_min: u32, to_min: u32) -> Vec<NaiveDate> {
+        let mut days: Vec<NaiveDate> = Vec::new();
+        for c in candles_1m {
+            let ny = match New_York.timestamp_opt(c.time, 0).single() {
+                Some(d) => d,
+                None => continue,
+            };
+            let m = ny.hour() * 60 + ny.minute();
+            if m >= from_min && m < to_min {
+                let d = ny.date_naive();
+                if days.last() != Some(&d) {
+                    days.push(d);
+                }
             }
         }
+        days.dedup();
+        days
+    }
 
-        (history, live)
+    /// `[start, end]` Unix bounds of one CME session: 18:00 NY the previous evening to 17:00 NY.
+    pub fn session_bounds(date: NaiveDate) -> Option<(i64, i64)> {
+        let start = Self::ny_time(date - chrono::Duration::days(1), 18)?;
+        let end = Self::ny_time(date, 17)?;
+        Some((start, end))
+    }
+
+    /// Unix time of `hh:mm` New York time on `date`.
+    pub fn ny_clock(date: NaiveDate, hour: u32, minute: u32) -> Option<i64> {
+        New_York
+            .with_ymd_and_hms(date.year(), date.month(), date.day(), hour, minute, 0)
+            .single()
+            .map(|dt| dt.timestamp())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono_tz::America::New_York as NY;
+
+    fn parse(text: &str, tz: Tz) -> Vec<Candle> {
+        MarketDataLoader::parse_reader(text.as_bytes(), tz).expect("parse")
+    }
+
+    // 2024-03-01 09:30 New York = 14:30 UTC.
+    const T: i64 = 1709303400;
+
+    #[test]
+    fn metatrader_tab_layout_in_utc() {
+        let c = parse("DateTime\tOpen\tHigh\tLow\tClose\tVolume\tTickVolume\n2024.03.01 14:30:00\t1\t2\t0.5\t1.5\t10\t10\n", chrono_tz::UTC);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].time, T);
+        assert_eq!((c[0].open, c[0].high, c[0].low, c[0].close, c[0].volume), (1.0, 2.0, 0.5, 1.5, 10.0));
+    }
+
+    #[test]
+    fn tradingview_unix_and_iso_offsets() {
+        let unix = parse("time,open,high,low,close,Volume\n1709303400,1,2,0.5,1.5,7\n", chrono_tz::UTC);
+        assert_eq!(unix[0].time, T);
+        let ms = parse("time,open,high,low,close\n1709303400000,1,2,0.5,1.5\n", chrono_tz::UTC);
+        assert_eq!(ms[0].time, T);
+        let iso = parse("time,open,high,low,close\n2024-03-01T09:30:00-05:00,1,2,0.5,1.5\n", chrono_tz::UTC);
+        assert_eq!(iso[0].time, T);
+        let z = parse("time,open,high,low,close\n2024-03-01T14:30:00Z,1,2,0.5,1.5\n", NY);
+        assert_eq!(z[0].time, T, "explicit offsets ignore the naive time zone");
+    }
+
+    #[test]
+    fn exchange_local_split_date_time_columns() {
+        let c = parse("Date,Time,Open,High,Low,Close,Volume\n03/01/2024,09:30,1,2,0.5,1.5,3\n", NY);
+        assert_eq!(c[0].time, T);
+    }
+
+    #[test]
+    fn ninjatrader_semicolon_without_header() {
+        let c = parse("20240301 093000;1;2;0.5;1.5;4\n", NY);
+        assert_eq!(c[0].time, T);
+        assert_eq!(c[0].volume, 4.0);
+    }
+
+    #[test]
+    fn sorts_dedups_and_skips_bad_rows() {
+        let c = parse(
+            "time,open,high,low,close\n1709303460,1,2,0.5,1.5\n1709303400,1,2,0.5,1.5\n1709303400,9,9,9,9\n1709303520,1,0.1,0.5,1.5\n",
+            chrono_tz::UTC,
+        );
+        assert_eq!(c.iter().map(|c| c.time).collect::<Vec<_>>(), vec![T, T + 60]);
+        assert_eq!(c[0].close, 9.0, "duplicate timestamp keeps the last row");
+    }
+
+    #[test]
+    fn rejects_unknown_header() {
+        assert!(MarketDataLoader::parse_reader("foo,bar,baz\n".as_bytes(), chrono_tz::UTC).is_err());
+    }
+
+    #[test]
+    fn trading_days_and_session_bounds() {
+        // Friday 2024-03-01 morning bar and a Sunday-evening bar (session date Monday 03-04,
+        // but outside the morning window, so not a trading day yet).
+        let fri = T;
+        let sun_eve = NY.with_ymd_and_hms(2024, 3, 3, 18, 5, 0).unwrap().timestamp();
+        let bars: Vec<Candle> = [fri, sun_eve]
+            .iter()
+            .map(|&t| Candle { time: t, open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 0.0 })
+            .collect();
+        let days = MarketDataLoader::trading_days(&bars, 8 * 60 + 30, 12 * 60);
+        assert_eq!(days, vec![NaiveDate::from_ymd_opt(2024, 3, 1).unwrap()]);
+        let (s, e) = MarketDataLoader::session_bounds(NaiveDate::from_ymd_opt(2024, 3, 4).unwrap()).unwrap();
+        assert!(s <= sun_eve && sun_eve <= e, "Sunday evening belongs to Monday's session");
     }
 }
