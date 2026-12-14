@@ -95,7 +95,9 @@ fn detect_columns(header: &[&str]) -> Option<Columns> {
         header.iter().position(|h| {
             let h = h.to_ascii_lowercase();
             let h = h.trim_start_matches('<').trim_end_matches('>');
-            names.iter().any(|n| h == *n)
+            // Also allow a time-zone or unit note after the name: "timestamp ET", "time (UTC)".
+            let first = h.split(|c: char| c == ' ' || c == '(').next().unwrap_or("").trim();
+            names.iter().any(|n| h == *n || first == *n)
         })
     };
     let open = find(&["open", "o"])?;
@@ -472,6 +474,17 @@ mod tests {
     fn exchange_local_split_date_time_columns() {
         let c = parse("Date,Time,Open,High,Low,Close,Volume\n03/01/2024,09:30,1,2,0.5,1.5,3\n", NY);
         assert_eq!(c[0].time, T);
+    }
+
+    #[test]
+    fn header_with_time_zone_note_and_extra_columns() {
+        let c = parse(
+            "timestamp ET,open,high,low,close,volume,Vwap_RTH,Vwap_ETH\n03/01/2024 09:30,1,2,0.5,1.5,540,0,1.2\n",
+            NY,
+        );
+        assert_eq!(c[0].time, T);
+        assert_eq!(c[0].volume, 540.0);
+        assert_eq!(c[0].close, 1.5);
     }
 
     #[test]

@@ -129,7 +129,7 @@ fn main() {
 
     strategy::params::set_global(config.model.clone());
 
-    let loader = match MarketDataLoader::load(&config.data, config.data_tz) {
+    let mut loader = match MarketDataLoader::load(&config.data, config.data_tz) {
         Ok(l) if !l.candles_1m.is_empty() => l,
         Ok(_) => {
             eprintln!("No bars found in {:?}", config.data);
@@ -141,13 +141,112 @@ fn main() {
         }
     };
 
+    if config.bar_close_stamped {
+        for c in &mut loader.candles_1m {
+            c.time -= 60;
+        }
+    }
+
     match config.command {
+        Command::Check => run_check(&config, &loader.candles_1m),
         Command::Scan => run_scan(&config, loader.candles_1m),
         Command::Sensitivity => run_sensitivity(loader.candles_1m),
         Command::Serve => tokio::runtime::Runtime::new()
             .expect("tokio runtime")
             .block_on(serve(config, loader.candles_1m)),
     }
+}
+
+/// `ict_bot check`: what the model needs from a data file, checked against the file.
+fn run_check(config: &AppConfig, bars: &[Candle]) {
+    use chrono::{Datelike, Timelike, Weekday};
+    let ny = |t: i64| chrono_tz::America::New_York.timestamp_opt(t, 0).single().expect("valid time");
+    let (first, last) = (bars[0].time, bars[bars.len() - 1].time);
+    println!("File:      {}", config.data.display());
+    println!("Bars:      {}", bars.len());
+    println!("From:      {} New York", ny(first).format("%Y-%m-%d %H:%M %a"));
+    println!("To:        {} New York", ny(last).format("%Y-%m-%d %H:%M %a"));
+    println!("Read as:   timestamps without an offset are {}{}", config.data_tz, if config.bar_close_stamped { ", bar close times (shifted back 1 minute)" } else { "" });
+    let mut ok = true;
+    let mut warn = |msg: String| {
+        ok = false;
+        println!("  ! {msg}");
+    };
+    println!();
+
+    // Bar spacing: 1-minute data.
+    let mut steps = std::collections::BTreeMap::new();
+    for w in bars.windows(2) {
+        *steps.entry(w[1].time - w[0].time).or_insert(0usize) += 1;
+    }
+    let one_min = steps.get(&60).copied().unwrap_or(0);
+    let spacing = one_min as f64 / (bars.len().max(2) - 1) as f64;
+    println!("1-minute spacing: {:.1}% of consecutive bars are 60 s apart", spacing * 100.0);
+    if spacing < 0.8 {
+        warn("This does not look like 1-minute data.".into());
+    }
+
+    // Prices on the tick.
+    let on_tick = |p: f64| ((p / config.tick).round() * config.tick - p).abs() < config.tick * 1e-3;
+    let off = bars.iter().filter(|c| ![c.open, c.high, c.low, c.close].iter().all(|p| on_tick(*p))).count();
+    println!("Prices on the {} tick: {:.1}% of bars", config.tick, 100.0 * (1.0 - off as f64 / bars.len() as f64));
+    if off as f64 > bars.len() as f64 * 0.01 {
+        warn(format!("{off} bars have prices off the {} tick: probably a CFD or adjusted series, not the futures contract.", config.tick));
+    }
+
+    // Session coverage: overnight bars must exist (the overnight range is 18:00-08:30).
+    let overnight = bars.iter().filter(|c| { let h = ny(c.time).hour(); h >= 18 || h < 8 }).count();
+    println!("Overnight bars (18:00-08:00 New York): {:.1}%", 100.0 * overnight as f64 / bars.len() as f64);
+    if overnight < bars.len() / 5 {
+        warn("Few or no overnight bars: the data looks like regular hours only. The model needs the full Globex session (ETH).".into());
+    }
+
+    // Time zone and bar stamping: CME opens 18:00 New York and halts 17:00-18:00.
+    let mut at = std::collections::HashMap::<(u32, u32), usize>::new();
+    for c in bars {
+        let t = ny(c.time);
+        *at.entry((t.hour(), t.minute())).or_insert(0) += 1;
+    }
+    let n = |h, m| at.get(&(h, m)).copied().unwrap_or(0);
+    let in_halt: usize = (1..60).map(|m| n(17, m)).sum();
+    println!(
+        "Bars stamped 17:00: {} | 17:01-17:59: {} | 18:00: {} | 18:01: {}",
+        n(17, 0), in_halt, n(18, 0), n(18, 1)
+    );
+    if in_halt > bars.len() / 200 {
+        warn("Many bars inside the 17:00-18:00 New York halt: the time zone is probably wrong. Try --data-tz America/New_York, America/Chicago or UTC.".into());
+    } else if n(17, 0) > n(18, 0) * 3 && n(18, 1) > n(18, 0) * 3 {
+        warn("Bars are stamped at their close (bars at 17:00, none at 18:00): add --bar-time close.".into());
+    } else if n(18, 0) > 0 {
+        println!("  Bars are stamped at their open, in the right time zone.");
+    }
+
+    // Missing minutes during the New York morning, where the model trades.
+    let mut morning_gaps = 0usize;
+    let mut days = std::collections::BTreeSet::new();
+    for w in bars.windows(2) {
+        let (a, b) = (ny(w[0].time), ny(w[1].time));
+        let mins = a.hour() * 60 + a.minute();
+        if a.date_naive() == b.date_naive() && (8 * 60..12 * 60).contains(&mins) && w[1].time - w[0].time > 60 {
+            morning_gaps += ((w[1].time - w[0].time) / 60 - 1) as usize;
+        }
+        if !matches!(a.weekday(), Weekday::Sat) {
+            days.insert(a.date_naive());
+        }
+    }
+    println!("Missing minutes between 08:00 and 12:00 New York: {morning_gaps} over {} days", days.len());
+    if morning_gaps > days.len() * 5 {
+        warn("Many missing minutes in the morning window: stop pools and gaps may be wrong.".into());
+    }
+
+    // Large jumps between consecutive bars (contract rolls in an unadjusted continuous series).
+    let jumps = bars
+        .windows(2)
+        .filter(|w| (w[1].open - w[0].close).abs() > w[0].close * 0.01 && w[1].time - w[0].time <= 3600)
+        .count();
+    println!("Jumps over 1% between consecutive bars: {jumps}");
+
+    println!("\n{}", if ok { "Looks usable." } else { "See the warnings above before running scan." });
 }
 
 /// `ict_bot sensitivity`: the scan re-run with each model setting moved down and up (and the

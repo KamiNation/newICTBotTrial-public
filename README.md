@@ -72,7 +72,12 @@ cargo run --release -- --data data/NQ1!_1m.csv --start 2025-06-13
 
 # An exchange-local export (no offset in the timestamps)
 cargo run --release -- scan --data data/nq_ninja.csv --data-tz America/New_York
+
+# Check a new file before trusting a scan: time zone, bar stamping, tick size, gaps
+cargo run --release -- check --data data/nq_ninja.csv --data-tz America/New_York
 ```
+
+`check` reports how many prices sit on the tick (CFD or broker data usually doesn't, and should not be used), whether bars appear during the 17:00–18:00 CME halt (a wrong `--data-tz`), whether the file stamps bars at their open or close, missing morning minutes and price jumps over 1%. It tells you which flag to add if something looks off.
 
 | Option | Default | Meaning |
 | :--- | :--- | :--- |
@@ -82,6 +87,7 @@ cargo run --release -- scan --data data/nq_ninja.csv --data-tz America/New_York
 | `--symbol`, `--description` | `NQ`, `E-mini Nasdaq-100 Futures` | Chart labels |
 | `--tick SIZE` | `0.25` | Minimum price increment (sets chart price scale) |
 | `--port N` | `3000` | Dashboard port |
+| `--bar-time open\|close` | `open` | Whether each timestamp is the bar's open or its close (`check` tells you) |
 | `--out FILE` | | `scan` only: also write results as CSV |
 
 **Model settings.** The video does not give these numbers, so they are options. They apply to `serve`, `scan` and `sensitivity` alike.

@@ -23,6 +23,8 @@ Usage: ict_bot [serve|scan|sensitivity] [options]
 Commands:
   serve (default)   Start the replay dashboard on http://localhost:<port>
   scan              Run the model over every session in the data and print each trade
+  check             Check a data file: coverage, gaps, tick size, time zone and whether
+                    bars are stamped at their open or close
   sensitivity       Re-run the scan with each model setting moved down and up, to see
                     whether the results depend on the exact values chosen
 
@@ -33,6 +35,9 @@ Options:
   --symbol SYM        Chart symbol name (default: NQ)
   --description TEXT  Chart symbol description (default: E-mini Nasdaq-100 Futures)
   --tick SIZE         Minimum price increment (default: 0.25)
+  --bar-time open|close  Whether each timestamp is the bar's open (default) or its close;
+                      close-stamped files (first bar of a session at 18:01) are shifted
+                      back one minute
   --start WHEN        Replay start: latest (default), first, YYYY-MM-DD (08:00 New York that
                       day) or \"YYYY-MM-DD HH:MM\" (New York time)
   --port N            Dashboard port (default: 3000)
@@ -59,6 +64,7 @@ pub enum Command {
     Serve,
     Scan,
     Sensitivity,
+    Check,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +79,8 @@ pub struct AppConfig {
     pub port: u16,
     pub out: Option<PathBuf>,
     pub model: ModelParams,
+    /// Timestamps mark the bar's close (shift back one bar on load).
+    pub bar_close_stamped: bool,
 }
 
 impl AppConfig {
@@ -91,6 +99,7 @@ impl AppConfig {
         let mut port = env("ICT_PORT").unwrap_or_else(|| "3000".into());
         let mut out = None;
         let mut model = ModelParams::default();
+        let mut bar_close_stamped = env("ICT_BAR_TIME").map_or(false, |v| v.eq_ignore_ascii_case("close"));
         let mut overrides = std::collections::BTreeMap::new();
         let num = |flag: &str, v: String| -> Result<f64, String> {
             v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("Invalid {flag} '{v}'"))
@@ -107,6 +116,14 @@ impl AppConfig {
                 "serve" => command = Command::Serve,
                 "scan" => command = Command::Scan,
                 "sensitivity" => command = Command::Sensitivity,
+                "check" => command = Command::Check,
+                "--bar-time" => {
+                    bar_close_stamped = match value()?.to_ascii_lowercase().as_str() {
+                        "open" => false,
+                        "close" => true,
+                        v => return Err(format!("Invalid --bar-time '{v}' (use open or close)")),
+                    }
+                }
                 "-h" | "--help" | "help" => return Err(USAGE.to_string()),
                 "--data" => data = Some(PathBuf::from(value()?)),
                 "--data-tz" => data_tz = value()?,
@@ -148,7 +165,7 @@ impl AppConfig {
 
         model.bias_overrides = std::sync::Arc::new(overrides);
 
-        Ok(Self { command, data, data_tz, symbol, description, tick, start, port, out, model })
+        Ok(Self { command, data, data_tz, symbol, description, tick, start, port, out, model, bar_close_stamped })
     }
 
     /// TradingView `pricescale` / `minmov` for the tick size (0.25 -> 100 / 25).
@@ -227,6 +244,15 @@ mod tests {
         assert!(parse(&["--data", "x.csv", "--stop", "wide"]).is_err());
         assert!(parse(&["--data", "x.csv", "--window-end", "08:00"]).is_err());
         assert!(parse(&["--data", "x.csv", "--slippage", "-1"]).is_err());
+    }
+
+    #[test]
+    fn check_command_and_bar_time() {
+        let c = parse(&["check", "--data", "x.csv", "--bar-time", "close"]).unwrap();
+        assert_eq!(c.command, Command::Check);
+        assert!(c.bar_close_stamped);
+        assert!(!parse(&["--data", "x.csv", "--bar-time", "open"]).unwrap().bar_close_stamped);
+        assert!(parse(&["--data", "x.csv", "--bar-time", "middle"]).is_err());
     }
 
     #[test]
